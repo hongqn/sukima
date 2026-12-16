@@ -448,6 +448,59 @@ pub fn highlight_ansi_line(line: &str, query: &str) -> String {
     out
 }
 
+/// Extract an exact `width`-column plain-text slice starting at display column `start_col`.
+///
+/// Double-width CJK characters that straddle either boundary are replaced with spaces,
+/// and short lines are right-padded with spaces so `visible_width(result) == width` always.
+#[must_use]
+pub fn slice_plain_cols(plain: &str, start_col: usize, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let end_col = start_col.saturating_add(width);
+    let mut out = String::with_capacity(width);
+    let mut cur = 0usize;
+    let mut emitted = 0usize;
+
+    for ch in plain.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cw == 0 {
+            continue;
+        }
+        if cur + cw <= start_col {
+            cur += cw;
+            continue;
+        }
+        if cur >= end_col {
+            break;
+        }
+        if cur < start_col {
+            let overlap = (cur + cw).min(end_col) - start_col;
+            for _ in 0..overlap {
+                out.push(' ');
+            }
+            emitted += overlap;
+        } else if cur + cw > end_col {
+            let rem = end_col - cur;
+            for _ in 0..rem {
+                out.push(' ');
+            }
+            emitted += rem;
+            break;
+        } else {
+            out.push(ch);
+            emitted += cw;
+        }
+        cur += cw;
+    }
+
+    while emitted < width {
+        out.push(' ');
+        emitted += 1;
+    }
+    out
+}
+
 /// Count unclosed OSC 8 links on a line (returns 0 iff every opened OSC 8 is closed).
 #[must_use]
 pub fn has_unclosed_osc8(line: &str) -> bool {

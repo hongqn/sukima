@@ -2,7 +2,8 @@
 
 use proptest::prelude::*;
 use sukima_core::ansi::{
-    has_unclosed_osc8, highlight_ansi_line, osc8, strip_ansi, styled_width, wrap_ansi_line,
+    has_unclosed_osc8, highlight_ansi_line, osc8, slice_plain_cols, strip_ansi, styled_width,
+    visible_width, wrap_ansi_line,
 };
 use sukima_core::config::Config;
 use sukima_core::input::InputParser;
@@ -267,5 +268,16 @@ proptest! {
             parse_github_remote_url(&format!("https://evilgithub.com/{owner}/{repo}.git")),
             None
         );
+    }
+
+    /// `slice_plain_cols` always produces an exact-width slice even across CJK wide characters.
+    #[test]
+    fn slice_plain_cols_has_exact_display_width(
+        text in "[a-zA-Z0-9 隙間日本語]{0,30}",
+        start in 0usize..25,
+        width in 0usize..30,
+    ) {
+        let sliced = slice_plain_cols(&text, start, width);
+        prop_assert_eq!(visible_width(&sliced), width);
     }
 }

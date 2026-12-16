@@ -7,8 +7,8 @@
 //! the active view.
 
 use crate::ansi::{
-    BOLD, C_BORDER, C_CYAN, C_H3, C_MUTED, RST, bg_rgb, clip_plain, fg_rgb, highlight_ansi_line,
-    strip_ansi, visible_width, wrap_ansi_line,
+    BOLD, C_BORDER, C_CYAN, C_H3, C_MUTED, DIM, RST, bg_rgb, clip_plain, fg_rgb,
+    highlight_ansi_line, pad_ansi, slice_plain_cols, strip_ansi, visible_width, wrap_ansi_line,
 };
 use crate::config::Config;
 use crate::input::{InputEvent, KeyEvent};
@@ -1120,63 +1120,77 @@ impl AppState {
 
         let is_loading = self.loading[tab_idx] && self.cache[tab_idx].is_none();
 
-        let (lines, top, pct, placements, hidden_count) = if let Some(ov) = &mut self.overlay {
-            let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
-            let (top, pct) = match ov {
-                Overlay::Help { scroll } => {
-                    let max_top = ov_lines.len().saturating_sub(body_rows);
-                    let clamped = (*scroll).min(max_top);
-                    *scroll = clamped;
-                    let pct = if ov_lines.len() <= body_rows {
-                        "ALL".to_owned()
-                    } else {
-                        format!("{}%", (clamped + body_rows) * 100 / ov_lines.len().max(1))
-                    };
-                    (clamped, pct)
-                }
-                _ => {
-                    let sel_line = sel_idx + 2;
-                    let top = if sel_line >= body_rows {
-                        (sel_line + 3).saturating_sub(body_rows)
-                    } else {
-                        0
-                    };
-                    let pct = if total > 0 {
-                        format!("{}/{total}", sel_idx + 1)
-                    } else {
-                        String::new()
-                    };
-                    (top, pct)
-                }
-            };
-            (ov_lines, top, pct, Vec::new(), 0usize)
-        } else if is_loading {
-            (
-                vec![
+        let (lines, top, pct, placements, hidden_count) =
+            if matches!(self.overlay, Some(Overlay::Help { .. })) {
+                // Keep the underlying page visible (dimmed) behind the floating help modal.
+                let (bg_lines, bg_top, hidden_count) = if is_loading {
+                    (
+                        vec![
+                            String::new(),
+                            format!(
+                                "  {C_CYAN}Loading {} ({})…{RST}",
+                                self.target.title,
+                                tab.label()
+                            ),
+                        ],
+                        0usize,
+                        0usize,
+                    )
+                } else {
+                    let doc = self.ensure_rendered(tab).clone();
+                    let max_top = doc.lines.len().saturating_sub(body_rows);
+                    let t = self.scroll_pos[tab_idx].min(max_top);
+                    self.scroll_pos[tab_idx] = t;
+                    (doc.lines, t, doc.hidden_count)
+                };
+                let scroll = match &mut self.overlay {
+                    Some(Overlay::Help { scroll }) => scroll,
+                    _ => unreachable!(),
+                };
+                let (modal_frame, pct) =
+                    compose_help_modal(&bg_lines, bg_top, cols, body_rows, scroll);
+                (modal_frame, 0usize, pct, Vec::new(), hidden_count)
+            } else if let Some(ov) = &mut self.overlay {
+                let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
+                let sel_line = sel_idx + 2;
+                let top = if sel_line >= body_rows {
+                    (sel_line + 3).saturating_sub(body_rows)
+                } else {
+                    0
+                };
+                let pct = if total > 0 {
+                    format!("{}/{total}", sel_idx + 1)
+                } else {
+                    String::new()
+                };
+                (ov_lines, top, pct, Vec::new(), 0usize)
+            } else if is_loading {
+                (
+                    vec![
+                        String::new(),
+                        format!(
+                            "  {C_CYAN}Loading {} ({})…{RST}",
+                            self.target.title,
+                            tab.label()
+                        ),
+                    ],
+                    0usize,
                     String::new(),
-                    format!(
-                        "  {C_CYAN}Loading {} ({})…{RST}",
-                        self.target.title,
-                        tab.label()
-                    ),
-                ],
-                0usize,
-                String::new(),
-                Vec::new(),
-                0usize,
-            )
-        } else {
-            let doc = self.ensure_rendered(tab).clone();
-            let max_top = doc.lines.len().saturating_sub(body_rows);
-            let top = self.scroll_pos[tab_idx].min(max_top);
-            self.scroll_pos[tab_idx] = top;
-            let pct = if doc.lines.len() <= body_rows {
-                "ALL".to_owned()
+                    Vec::new(),
+                    0usize,
+                )
             } else {
-                format!("{}%", (top + body_rows) * 100 / doc.lines.len().max(1))
+                let doc = self.ensure_rendered(tab).clone();
+                let max_top = doc.lines.len().saturating_sub(body_rows);
+                let top = self.scroll_pos[tab_idx].min(max_top);
+                self.scroll_pos[tab_idx] = top;
+                let pct = if doc.lines.len() <= body_rows {
+                    "ALL".to_owned()
+                } else {
+                    format!("{}%", (top + body_rows) * 100 / doc.lines.len().max(1))
+                };
+                (doc.lines, top, pct, doc.placements, doc.hidden_count)
             };
-            (doc.lines, top, pct, doc.placements, doc.hidden_count)
-        };
 
         let back_hint = if self.history.is_empty() {
             String::new()
@@ -1444,87 +1458,201 @@ fn render_overlay(ov: &Overlay, cols: usize) -> (Vec<String>, usize, usize) {
                 }
             }
         }
-        Overlay::Help { .. } => {
-            render_help_lines(&mut lines, cols);
-        }
+        Overlay::Help { .. } => {}
     }
     (lines, sel_idx, total)
 }
 
-fn render_help_lines(lines: &mut Vec<String>, cols: usize) {
+/// Composite a centered floating rounded-box help modal (with drop shadow) over the
+/// dimmed underlying document lines.
+fn compose_help_modal(
+    bg_lines: &[String],
+    bg_top: usize,
+    cols: usize,
+    body_rows: usize,
+    scroll: &mut usize,
+) -> (Vec<String>, String) {
+    let modal_bg = bg_rgb(32, 38, 50);
+    let shadow_bg = bg_rgb(14, 17, 23);
+    let border_fg = fg_rgb(136, 192, 208);
+    let title_fg = fg_rgb(245, 247, 250);
+    let desc_fg = fg_rgb(216, 222, 233);
+    let dim_bg_fg = fg_rgb(76, 86, 106);
+
+    let box_w = cols.saturating_sub(6).clamp(32.min(cols), 76.min(cols));
+    let inner_w = box_w.saturating_sub(4).max(10);
+    let content = build_help_content(inner_w, &modal_bg, &desc_fg);
+
+    let max_box_h = body_rows.saturating_sub(2).max(4.min(body_rows));
+    let box_h = (content.len() + 2).min(max_box_h).max(4.min(body_rows));
+    let inner_h = box_h.saturating_sub(2);
+
+    let max_scroll = content.len().saturating_sub(inner_h);
+    let top = (*scroll).min(max_scroll);
+    *scroll = top;
+    let pct = if content.len() <= inner_h {
+        "ALL".to_owned()
+    } else {
+        format!("{}%", (top + inner_h) * 100 / content.len().max(1))
+    };
+
+    let box_x = cols.saturating_sub(box_w) / 2;
+    let box_y = body_rows.saturating_sub(box_h) / 2;
+
+    // Build top border: `╭─ Keyboard Shortcuts ─────────╮`
+    let title_lbl = " Keyboard Shortcuts ";
+    let top_fill = box_w.saturating_sub(3 + visible_width(title_lbl));
+    let top_border = format!(
+        "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title_lbl}{RST}{modal_bg}{border_fg}{}╮{RST}",
+        "─".repeat(top_fill)
+    );
+
+    // Build bottom border: `╰─ j/k:Scroll  ?/Esc/q:Close ─── ALL ─╯`
+    let left_hint = " j/k:Scroll  ?/Esc/q:Close ";
+    let right_hint = format!(" {pct} ");
+    let bot_border = if box_w >= 6 + visible_width(left_hint) + visible_width(&right_hint) {
+        let mid = box_w - 5 - visible_width(left_hint) - visible_width(&right_hint);
+        format!(
+            "{modal_bg}{border_fg}╰─{C_MUTED}{left_hint}{border_fg}{}{C_CYAN}{right_hint}{border_fg}─╯{RST}",
+            "─".repeat(mid)
+        )
+    } else {
+        format!(
+            "{modal_bg}{border_fg}╰{}╯{RST}",
+            "─".repeat(box_w.saturating_sub(2))
+        )
+    };
+
+    let mut out = Vec::with_capacity(body_rows);
+    for row in 0..body_rows {
+        let bg_plain = bg_lines
+            .get(bg_top + row)
+            .map(|l| strip_ansi(l))
+            .unwrap_or_default();
+
+        if row >= box_y && row < box_y + box_h {
+            let local_r = row - box_y;
+            let modal_row = if local_r == 0 {
+                top_border.clone()
+            } else if local_r + 1 == box_h {
+                bot_border.clone()
+            } else {
+                let line = content
+                    .get(top + local_r - 1)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let padded = pad_ansi(line, inner_w, &modal_bg);
+                format!(
+                    "{modal_bg}{border_fg}│ {RST}{modal_bg}{padded}{modal_bg}{border_fg} │{RST}"
+                )
+            };
+
+            let left_bg = slice_plain_cols(&bg_plain, 0, box_x);
+            let has_r_shadow = local_r > 0 && box_x + box_w < cols;
+            let r_start = box_x + box_w + usize::from(has_r_shadow);
+            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
+            let r_shadow = if has_r_shadow {
+                format!("{shadow_bg} {RST}")
+            } else {
+                String::new()
+            };
+
+            out.push(format!(
+                "{DIM}{dim_bg_fg}{left_bg}{RST}{modal_row}{r_shadow}{DIM}{dim_bg_fg}{right_bg}{RST}"
+            ));
+        } else if row == box_y + box_h && box_x + 1 < cols {
+            // Subtle 1-row bottom drop shadow shifted +1 col right.
+            let sh_x = box_x + 1;
+            let sh_w = box_w.min(cols.saturating_sub(sh_x));
+            let left_bg = slice_plain_cols(&bg_plain, 0, sh_x);
+            let r_start = sh_x + sh_w;
+            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
+            out.push(format!(
+                "{DIM}{dim_bg_fg}{left_bg}{RST}{shadow_bg}{}{RST}{DIM}{dim_bg_fg}{right_bg}{RST}",
+                " ".repeat(sh_w)
+            ));
+        } else {
+            let full_bg = slice_plain_cols(&bg_plain, 0, cols);
+            out.push(format!("{DIM}{dim_bg_fg}{full_bg}{RST}"));
+        }
+    }
+
+    (out, pct)
+}
+
+fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<String> {
     const SECTIONS: &[(&str, &[(&str, &str)])] = &[
         (
             "Navigation",
             &[
-                ("j / k / ↑ / ↓ / wheel", "Scroll line by line"),
-                ("Space / b / PgDn / PgUp", "Scroll full page down / up"),
+                ("j/k / ↑/↓ / wheel", "Scroll line by line"),
+                ("Space/b / PgDn/PgUp", "Scroll full page down / up"),
                 ("Ctrl-d / Ctrl-u", "Scroll half-page down / up"),
-                ("g / G / Home / End", "Jump to top / bottom"),
-                ("] / [", "Jump to next / previous comment"),
+                ("g/G / Home/End", "Jump to top / bottom"),
+                ("] / [", "Next / previous comment"),
             ],
         ),
         (
             "Jump & Links",
             &[
-                (
-                    "O / : / Ctrl-k",
-                    "Jump to Linear ID (DEV-123, 123), PR/Issue (#42, PR#42, issue#42, owner/repo!42), or URL",
-                ),
-                (
-                    "l",
-                    "Open linked PRs, Issues, parent, or sub-issues in-place",
-                ),
+                ("O / : / Ctrl-k", "Jump to DEV-123, PR#42, #42, or URL"),
+                ("l", "Open linked PRs / Issues in-place"),
                 ("Backspace", "Go back in navigation history"),
             ],
         ),
         (
             "PR Tabs & Diff",
             &[
-                ("1 / 2 (d) / 3", "Switch PR tabs: Overview / Diff / Checks"),
-                ("f", "Changed files jump overlay (PR Diff)"),
+                ("1 / 2 (d) / 3", "PR tabs: Overview / Diff / Checks"),
+                ("f", "Changed files overlay (PR Diff)"),
             ],
         ),
         (
             "Search & View",
             &[
-                ("/ / n / N", "Search in document / next / previous match"),
-                ("Esc", "Clear search (or quit when no search is active)"),
-                ("t", "Toggle collapsed bot / telemetry comments"),
-                ("i", "Toggle inline Kitty Graphics images"),
-                ("m", "Toggle mouse wheel capture (off for text selection)"),
+                ("/ / n / N", "Search / next / previous match"),
+                ("Esc", "Clear search (or quit)"),
+                ("t", "Toggle collapsed bot comments"),
+                ("i", "Toggle inline Kitty images"),
+                ("m", "Toggle mouse wheel (off to select)"),
             ],
         ),
         (
             "Actions",
             &[
-                ("c", "Post a comment via $EDITOR"),
-                ("y", "Copy current URL to clipboard (OSC 52)"),
-                (
-                    "o",
-                    "Open in browser (focuses existing Chrome tab on macOS)",
-                ),
-                (
-                    "r",
-                    "Refresh active tab now (also auto-refreshes in background)",
-                ),
-                ("?", "Toggle this keyboard shortcuts help"),
+                ("c", "Post comment via $EDITOR"),
+                ("y", "Copy URL to clipboard (OSC 52)"),
+                ("o", "Open in browser (Chrome tab dedup)"),
+                ("r", "Refresh now (auto-refreshes live)"),
+                ("?", "Toggle this shortcuts overlay"),
                 ("q / Ctrl-c", "Quit"),
             ],
         ),
     ];
 
-    lines.push(String::new());
-    for (section, entries) in SECTIONS {
-        lines.push(format!("  {BOLD}{C_H3}{section}{RST}"));
-        for (keys, desc) in *entries {
-            let row = format!(
-                "    {BOLD}{C_CYAN}{keys:<24}{RST} {}{desc}{RST}",
-                fg_rgb(216, 222, 233)
-            );
-            lines.extend(wrap_ansi_line(&row, cols));
+    let key_w = if inner_w >= 54 { 20 } else { 15 };
+    let desc_w = inner_w.saturating_sub(2 + key_w + 1).max(12);
+    let cont_pad = " ".repeat(2 + key_w + 1);
+    let mut lines = Vec::new();
+    for (si, (section, entries)) in SECTIONS.iter().enumerate() {
+        if si > 0 {
+            lines.push(String::new());
         }
-        lines.push(String::new());
+        lines.push(format!("{modal_bg}{BOLD}{C_H3}{section}{RST}{modal_bg}"));
+        for (keys, desc) in *entries {
+            let wrapped = wrap_ansi_line(desc, desc_w);
+            for (wi, seg) in wrapped.into_iter().enumerate() {
+                if wi == 0 {
+                    lines.push(format!(
+                        "{modal_bg}  {BOLD}{C_CYAN}{keys:<key_w$}{RST}{modal_bg} {desc_fg}{seg}{RST}{modal_bg}"
+                    ));
+                } else {
+                    lines.push(format!("{modal_bg}{cont_pad}{desc_fg}{seg}{RST}{modal_bg}"));
+                }
+            }
+        }
     }
+    lines
 }
 
 #[cfg(test)]
@@ -1927,13 +2055,22 @@ mod tests {
             0,
         );
 
-        // `?` opens Help overlay even while initial load is still in progress.
+        // Deliver background content so we can verify it stays visible (dimmed) behind the modal.
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Text("TOP-BACKDROP-MARKER\nline 2".into())),
+        });
+
+        // `?` opens floating Help modal centered over the dimmed document.
         let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('?'))));
         assert_eq!(app.overlay, Some(Overlay::Help { scroll: 0 }));
 
         let frame = app.render_frame(|_| None);
         let plain = strip_ansi(&frame);
-        assert!(plain.contains("Keyboard Shortcuts"));
+        assert!(plain.contains("╭─ Keyboard Shortcuts"));
+        assert!(plain.contains("TOP-BACKDROP-MARKER"));
         assert!(plain.contains("O / : / Ctrl-k"));
 
         // `j` scrolls down, `k` scrolls back up, `o` is ignored inside Help.
