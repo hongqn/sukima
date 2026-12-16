@@ -1,0 +1,37 @@
+---
+source: crates/sukima-core/tests/snapshots.rs
+expression: plain
+---
+╭──────────────────────────────────────────────────────────────────────────╮
+│ DEV-42   In Progress   Project: Sukima  Cycle: Cycle 12                  │
+│ Eliminate stale prefetch race in terminal viewer                         │
+│ Parent: DEV-1 Rust rewrite                                               │
+│ Branch: feat/dev-42-epoch-guard                                          │
+╰──────────────────────────────────────────────────────────────────────────╯
+
+Sub-issues (1)
+  DEV-43  Done  Add Kani proofs
+
+Attachments (1)
+  🔗 PR #7
+
+▌ Summary
+
+Fixes DEV-41.
+
+╭───────┬────────╮
+│ Check │ Status │
+├───────┼────────┤
+│ TLC   │ Pass   │
+│ Kani  │ Pass   │
+╰───────┴────────╯
+
+─── Comments (3) ──────────────────────────────────────────────────────────
+
+▸ @ci-bot · 30m ago  [CI telemetry — press t to show]
+
+@alice  15m ago
+  Looks solid!
+
+  │ @bob  5m ago
+  │   Agreed, merging after Kani.

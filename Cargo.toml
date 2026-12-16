@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/hongqn/sukima"
+description = "Modern terminal TUI viewer for GitHub PRs, GitHub Issues, and Linear Issues"
+
+[workspace.dependencies]
+sukima-core = { path = "crates/sukima-core" }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+libc = "0.2"
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+unicode-width = "0.2"
+ureq = { version = "3", features = ["rustls"] }
+# Tests only.
+insta = { version = "1", features = ["json"] }
+proptest = "1"
+url = "2"
+
+[workspace.lints.rust]
+# `cfg(kani)`: Kani proofs (`cargo xtask kani`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+# Every unsafe block says why it is sound (`// SAFETY: ...`).
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Installed by `cargo xtask hooks` (git config core.hooksPath .githooks).
+# Never skip it (no --no-verify): fix what it finds.
+set -eu
+if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --pre-commit --staged --no-banner --redact --config .gitleaks.toml
+else
+    echo "pre-commit: gitleaks is not installed (brew install gitleaks)" >&2
+    exit 1
+fi
+exec cargo xtask verify

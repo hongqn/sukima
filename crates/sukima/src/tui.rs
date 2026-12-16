@@ -1,0 +1,460 @@
+//! Interactive terminal UI runtime (and static ANSI non-TTY fallback).
+//!
+//! Drives `sukima_core::app::AppState` via `crossterm` raw mode, background
+//! worker threads for async tab prefetches & image decoding, and DEC 2026
+//! synchronized output + Kitty Graphics Protocol.
+
+use crate::browser::{find_bin, open_in_browser};
+use crate::provider::{fetch_image_png, fetch_tab, post_comment};
+use crate::tty_size::terminal_geometry;
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sukima_core::ansi::osc52_copy_seq;
+use sukima_core::app::{AppEvent, AppState, Effect, PersistedHistoryEntry};
+use sukima_core::config::Config;
+use sukima_core::input::InputParser;
+use sukima_core::kitty::{
+    CLEAR_ALL_IMAGES_SEQ, CLEAR_PLACEMENTS_SEQ, CellMetrics, encode_transmit_png,
+};
+use sukima_core::markdown::ImageSlot;
+use sukima_core::model::{Tab, TabPayload};
+use sukima_core::render::{RenderContext, render_github_item, render_linear_issue};
+use sukima_core::target::Target;
+
+/// Run the viewer: static ANSI if stdout/stdin is not a TTY, interactive TUI otherwise.
+pub fn run_viewer(target: Target, config: Config) -> Result<(), String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return run_static(target, config);
+    }
+    run_interactive(target, config)
+}
+
+fn run_static(target: Target, config: Config) -> Result<(), String> {
+    let payload = fetch_tab(&target, Tab::Overview, 100, 40, &config)?;
+    let ignored = config.ignored_prefixes();
+    let ctx = RenderContext {
+        width: 100,
+        workspace: &target.linear_workspace,
+        config: &config,
+        ignored_prefixes: &ignored,
+        hide_collapsed: true,
+        show_images: false,
+        cell: CellMetrics::default(),
+        now_unix: now_unix(),
+    };
+    match payload {
+        TabPayload::Linear(issue) => {
+            let doc = render_linear_issue(&issue, ctx, |_| ImageSlot::Failed);
+            println!("{}", doc.lines.join("\n"));
+        }
+        TabPayload::GitHub(item) => {
+            let doc = render_github_item(&item, ctx, |_| ImageSlot::Failed);
+            println!("{}", doc.lines.join("\n"));
+        }
+        TabPayload::Diff { rendered, .. } => println!("{rendered}"),
+        TabPayload::Text(t) => println!("{t}"),
+    }
+    Ok(())
+}
+
+struct ImageGpuCache {
+    next_id: u32,
+    entries: BTreeMap<String, (u32, Option<Vec<u8>>)>,
+}
+
+impl ImageGpuCache {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn insert_ready(&mut self, url: String, png: Vec<u8>) {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.entries.insert(url, (id, Some(png)));
+    }
+
+    fn prepare_for_frame(&mut self, url: &str) -> Option<(u32, String)> {
+        let (id, pending_png) = self.entries.get_mut(url)?;
+        let tx = if let Some(png) = pending_png.take() {
+            encode_transmit_png(*id, &png)
+        } else {
+            String::new()
+        };
+        Some((*id, tx))
+    }
+}
+
+enum RuntimeMsg {
+    App(AppEvent),
+    ImageBytes { url: String, png: Vec<u8> },
+    InputBytes(Vec<u8>),
+    InputClosed,
+}
+
+fn run_interactive(target: Target, config: Config) -> Result<(), String> {
+    let (cols, rows, cell) = terminal_geometry();
+    let prior_history = load_persisted_history();
+    let (mut app, init_effects) =
+        AppState::new(target, config, prior_history, cols, rows, cell, now_unix());
+
+    crossterm::terminal::enable_raw_mode().map_err(|e| format!("raw mode failed: {e}"))?;
+    let _guard = TerminalGuard;
+
+    let mut stdout = std::io::stdout();
+    let mouse_init = if app.mouse_enabled {
+        "\x1b[?1000h\x1b[?1006h"
+    } else {
+        ""
+    };
+    write!(stdout, "\x1b[?1049h\x1b[2J{mouse_init}")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| e.to_string())?;
+
+    let (tx, rx) = mpsc::channel::<RuntimeMsg>();
+
+    // Dedicated stdin reader thread so key/mouse events never block async fetch completions.
+    let input_tx = tx.clone();
+    thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    let _ = input_tx.send(RuntimeMsg::InputClosed);
+                    break;
+                }
+                Ok(n) => {
+                    if input_tx
+                        .send(RuntimeMsg::InputBytes(buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = input_tx.send(RuntimeMsg::InputClosed);
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut parser = InputParser::new();
+    let mut gpu_cache = ImageGpuCache::new();
+    let mut last_size = (cols, rows, cell);
+
+    // Dispatch initial effects (Overview + background PR Diff/Checks prefetch).
+    if dispatch_effects(init_effects, &app, &tx, &mut stdout)? {
+        return Ok(());
+    }
+    draw_frame(&mut app, &mut gpu_cache, &mut stdout)?;
+
+    loop {
+        let msg = rx.recv_timeout(Duration::from_millis(50));
+        let mut need_redraw = false;
+        let mut pending_effects = Vec::new();
+
+        // Check for terminal resize every tick.
+        let cur_size = terminal_geometry();
+        if cur_size != last_size {
+            last_size = cur_size;
+            pending_effects.extend(app.handle(AppEvent::Resize {
+                cols: cur_size.0,
+                rows: cur_size.1,
+                cell: cur_size.2,
+            }));
+            need_redraw = true;
+        }
+
+        match msg {
+            Ok(RuntimeMsg::InputBytes(bytes)) => {
+                for ev in parser.feed(&bytes) {
+                    pending_effects.extend(app.handle(AppEvent::Input(ev)));
+                    need_redraw = true;
+                }
+            }
+            Ok(RuntimeMsg::InputClosed) => break,
+            Ok(RuntimeMsg::ImageBytes { url, png }) => {
+                gpu_cache.insert_ready(url, png);
+                need_redraw = true;
+            }
+            Ok(RuntimeMsg::App(ev)) => {
+                app.set_now_unix(now_unix());
+                pending_effects.extend(app.handle(ev));
+                need_redraw = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(esc) = parser.flush_pending_esc() {
+                    pending_effects.extend(app.handle(AppEvent::Input(esc)));
+                    need_redraw = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        // Drain any immediately queued messages before rendering so bursts coalesce cleanly.
+        while let Ok(more) = rx.try_recv() {
+            match more {
+                RuntimeMsg::InputBytes(bytes) => {
+                    for ev in parser.feed(&bytes) {
+                        pending_effects.extend(app.handle(AppEvent::Input(ev)));
+                        need_redraw = true;
+                    }
+                }
+                RuntimeMsg::InputClosed => return Ok(()),
+                RuntimeMsg::ImageBytes { url, png } => {
+                    gpu_cache.insert_ready(url, png);
+                    need_redraw = true;
+                }
+                RuntimeMsg::App(ev) => {
+                    app.set_now_unix(now_unix());
+                    pending_effects.extend(app.handle(ev));
+                    need_redraw = true;
+                }
+            }
+        }
+
+        if !pending_effects.is_empty() && dispatch_effects(pending_effects, &app, &tx, &mut stdout)?
+        {
+            break;
+        }
+        if need_redraw {
+            draw_frame(&mut app, &mut gpu_cache, &mut stdout)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn draw_frame(
+    app: &mut AppState,
+    gpu_cache: &mut ImageGpuCache,
+    stdout: &mut std::io::Stdout,
+) -> Result<(), String> {
+    let frame = app.render_frame(|url| gpu_cache.prepare_for_frame(url));
+    stdout
+        .write_all(frame.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|e| e.to_string())
+}
+
+fn dispatch_effects(
+    effects: Vec<Effect>,
+    app: &AppState,
+    tx: &mpsc::Sender<RuntimeMsg>,
+    stdout: &mut std::io::Stdout,
+) -> Result<bool, String> {
+    for eff in effects {
+        match eff {
+            Effect::Quit => return Ok(true),
+            Effect::FetchTab {
+                epoch,
+                generation,
+                target,
+                tab,
+                cols,
+                rows,
+            } => {
+                let tx_clone = tx.clone();
+                let cfg = app.config.clone();
+                thread::spawn(move || {
+                    let result = fetch_tab(&target, tab, cols, rows, &cfg);
+                    let _ = tx_clone.send(RuntimeMsg::App(AppEvent::FetchCompleted {
+                        epoch,
+                        generation,
+                        tab,
+                        result,
+                    }));
+                });
+            }
+            Effect::FetchImage {
+                url,
+                linear_workspace,
+            } => {
+                let tx_clone = tx.clone();
+                thread::spawn(move || match fetch_image_png(&url, &linear_workspace) {
+                    Ok((dims, png)) => {
+                        let _ = tx_clone.send(RuntimeMsg::ImageBytes {
+                            url: url.clone(),
+                            png,
+                        });
+                        let _ = tx_clone.send(RuntimeMsg::App(AppEvent::ImageLoaded {
+                            url,
+                            result: Ok(dims),
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = tx_clone.send(RuntimeMsg::App(AppEvent::ImageLoaded {
+                            url,
+                            result: Err(e),
+                        }));
+                    }
+                });
+            }
+            Effect::CopyClipboard(text) => {
+                let seq = osc52_copy_seq(&text);
+                let _ = stdout
+                    .write_all(seq.as_bytes())
+                    .and_then(|()| stdout.flush());
+            }
+            Effect::OpenBrowser(url) => {
+                let _ = open_in_browser(&url, app.config.browser);
+            }
+            Effect::SetMouse(on) => {
+                let seq = if on {
+                    "\x1b[?1000h\x1b[?1006h"
+                } else {
+                    "\x1b[?1000l\x1b[?1006l"
+                };
+                let _ = stdout
+                    .write_all(seq.as_bytes())
+                    .and_then(|()| stdout.flush());
+            }
+            Effect::PersistHistory(items) => {
+                save_persisted_history(&items);
+            }
+            Effect::LaunchEditor(target) => {
+                let linear_uuid = match &app.cache[Tab::Overview.index()] {
+                    Some(TabPayload::Linear(issue)) => Some(issue.id.clone()),
+                    _ => None,
+                };
+                let (ok, message) =
+                    run_editor_comment(&target, linear_uuid.as_deref(), app.mouse_enabled, stdout);
+                let _ = tx.send(RuntimeMsg::App(AppEvent::CommentPosted { ok, message }));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn run_editor_comment(
+    target: &Target,
+    linear_uuid: Option<&str>,
+    mouse_enabled: bool,
+    stdout: &mut std::io::Stdout,
+) -> (bool, String) {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
+        .or_else(|| find_bin("nvim"))
+        .or_else(|| find_bin("vim"))
+        .or_else(|| find_bin("vi"));
+    let Some(editor) = editor else {
+        return (false, "No editor found ($EDITOR/nvim/vim)".to_owned());
+    };
+
+    let tmp_path = std::env::temp_dir().join(format!("sukima-edit-{}.md", std::process::id()));
+    let template = format!(
+        "\n<!-- Comment on {} -->\n<!-- Lines starting with <!-- are stripped. Leave empty to cancel. -->\n",
+        target.title
+    );
+    if std::fs::write(&tmp_path, template).is_err() {
+        return (false, "Failed to create temp file".to_owned());
+    }
+
+    // Leave alt-screen & raw mode cleanly for $EDITOR.
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = write!(
+        stdout,
+        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}\x1b[?25h\x1b[?1049l"
+    )
+    .and_then(|()| stdout.flush());
+
+    let _ = Command::new(&editor).arg(&tmp_path).status();
+
+    // Restore raw mode & alt-screen.
+    let _ = crossterm::terminal::enable_raw_mode();
+    let mouse_seq = if mouse_enabled {
+        "\x1b[?1000h\x1b[?1006h"
+    } else {
+        ""
+    };
+    let _ = write!(stdout, "\x1b[?1049h\x1b[2J{mouse_seq}").and_then(|()| stdout.flush());
+
+    let raw = std::fs::read_to_string(&tmp_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp_path);
+    let body: String = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("<!--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned();
+    if body.is_empty() {
+        return (false, "Comment cancelled".to_owned());
+    }
+
+    match post_comment(target, &body, linear_uuid) {
+        Ok(()) => (true, "Comment posted!".to_owned()),
+        Err(e) => (false, e.chars().take(60).collect()),
+    }
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut stdout = std::io::stdout();
+        let _ = write!(
+            stdout,
+            "\x1b[?1000l\x1b[?1006l{CLEAR_ALL_IMAGES_SEQ}\x1b[?25h\x1b[?1049l"
+        );
+        let _ = stdout.flush();
+    }
+}
+
+fn history_file_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("sukima/history.json"));
+    }
+    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    #[cfg(target_os = "macos")]
+    {
+        Some(home.join("Library/Caches/sukima/history.json"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(home.join(".cache/sukima/history.json"))
+    }
+}
+
+fn load_persisted_history() -> Vec<PersistedHistoryEntry> {
+    let Some(path) = history_file_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_persisted_history(items: &[PersistedHistoryEntry]) {
+    let Some(path) = history_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(items) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}

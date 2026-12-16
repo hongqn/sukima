@@ -1,0 +1,433 @@
+//! External data providers: GitHub (`gh` + optional `delta`), Linear (direct GraphQL
+//! API when `LINEAR_API_KEY` is configured, with automatic `@schpet/linear-cli` fallback),
+//! and cross-platform Kitty inline image fetching & decoding.
+
+use crate::browser::find_bin;
+use image::ImageReader;
+use image::imageops::FilterType;
+use std::io::{Cursor, Read, Write};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use sukima_core::ansi::clean_pty_text;
+use sukima_core::config::Config;
+use sukima_core::kitty::ImageDims;
+use sukima_core::model::{
+    GH_ISSUE_FIELDS, GH_PR_FIELDS, Tab, TabPayload, linear_comment_graphql_body,
+    linear_issue_graphql_body, parse_diff_files, parse_github_json, parse_linear_cli_json,
+    parse_linear_graphql_json,
+};
+use sukima_core::secret::AuthToken;
+use sukima_core::target::{Target, TargetKind, should_attach_linear_token};
+
+const LINEAR_GRAPHQL_ENDPOINT: &str = "https://api.linear.app/graphql";
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DECODED_DIM: u32 = 1600;
+
+/// Resolve a Linear `AuthToken` from `LINEAR_API_KEY` env var first, falling back to
+/// `@schpet/linear-cli` `linear auth token` when available.
+#[must_use]
+pub fn resolve_linear_token(workspace: &str) -> Option<AuthToken> {
+    if let Ok(raw) = std::env::var("LINEAR_API_KEY")
+        && let Some(tok) = AuthToken::new(raw)
+    {
+        return Some(tok);
+    }
+    let linear = find_bin("linear")?;
+    let mut cmd = Command::new(linear);
+    if !workspace.is_empty() {
+        cmd.args(["-w", workspace]);
+    }
+    cmd.args(["auth", "token"]).stdin(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    AuthToken::new(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Fetch one tab's payload for `target`.
+pub fn fetch_tab(
+    target: &Target,
+    tab: Tab,
+    cols: u16,
+    _rows: u16,
+    _config: &Config,
+) -> Result<TabPayload, String> {
+    match target.kind {
+        TargetKind::GitHubPr => fetch_github_pr(target, tab, cols),
+        TargetKind::GitHubIssue => fetch_github_issue(target),
+        TargetKind::LinearIssue => fetch_linear_issue(target),
+        TargetKind::Unknown => Err(format!("Unsupported link: {}", target.raw)),
+    }
+}
+
+fn fetch_github_pr(target: &Target, tab: Tab, cols: u16) -> Result<TabPayload, String> {
+    let gh = find_bin("gh").ok_or_else(|| "Error: `gh` CLI not found in PATH.".to_owned())?;
+    match tab {
+        Tab::Overview => {
+            let out = Command::new(&gh)
+                .args(["pr", "view", &target.url, "--json", GH_PR_FIELDS])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("gh pr view failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "gh pr view failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let item =
+                parse_github_json(&String::from_utf8_lossy(&out.stdout), TargetKind::GitHubPr)?;
+            Ok(TabPayload::GitHub(Box::new(item)))
+        }
+        Tab::Diff => {
+            let out = Command::new(&gh)
+                .args(["pr", "diff", &target.url])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("gh pr diff failed: {e}"))?;
+            if !out.status.success() && out.stdout.is_empty() {
+                return Err(format!(
+                    "gh pr diff failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let raw_diff = String::from_utf8_lossy(&out.stdout).into_owned();
+            if raw_diff.trim().is_empty() {
+                return Ok(TabPayload::Text("(Empty diff)".to_owned()));
+            }
+            let files = parse_diff_files(&raw_diff);
+            let rendered = pipe_through_delta(&raw_diff, cols).unwrap_or(raw_diff);
+            Ok(TabPayload::Diff { rendered, files })
+        }
+        Tab::Checks => {
+            let out = Command::new(&gh)
+                .args(["pr", "checks", &target.url])
+                .env("GH_FORCE_TTY", cols.to_string())
+                .env("CLICOLOR_FORCE", "1")
+                .env("FORCE_COLOR", "1")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("gh pr checks failed: {e}"))?;
+            let combined = if out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            } else {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let cleaned = clean_pty_text(&combined);
+            Ok(TabPayload::Text(if cleaned.trim().is_empty() {
+                "(No checks reported)".to_owned()
+            } else {
+                cleaned
+            }))
+        }
+    }
+}
+
+fn pipe_through_delta(diff_text: &str, cols: u16) -> Option<String> {
+    let delta = find_bin("delta")?;
+    let mut child = Command::new(delta)
+        .args([
+            "--paging=never",
+            &format!("--width={}", cols.max(40)),
+            "--line-numbers",
+        ])
+        .env("CLICOLOR_FORCE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(diff_text.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+fn fetch_github_issue(target: &Target) -> Result<TabPayload, String> {
+    let gh = find_bin("gh").ok_or_else(|| "Error: `gh` CLI not found in PATH.".to_owned())?;
+    let out = Command::new(&gh)
+        .args(["issue", "view", &target.url, "--json", GH_ISSUE_FIELDS])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("gh issue view failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh issue view failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let item = parse_github_json(
+        &String::from_utf8_lossy(&out.stdout),
+        TargetKind::GitHubIssue,
+    )?;
+    Ok(TabPayload::GitHub(Box::new(item)))
+}
+
+fn fetch_linear_issue(target: &Target) -> Result<TabPayload, String> {
+    // 1. Direct GraphQL API when `LINEAR_API_KEY` is explicitly configured (fast, zero Node).
+    if let Ok(raw_key) = std::env::var("LINEAR_API_KEY")
+        && let Some(token) = AuthToken::new(raw_key)
+    {
+        return fetch_linear_graphql(&target.linear_id, &token);
+    }
+
+    // 2. Fallback to `@schpet/linear-cli` (supports multi-workspace `-w`).
+    let linear = find_bin("linear").ok_or_else(|| {
+        "Linear auth not configured: set LINEAR_API_KEY or install @schpet/linear-cli.".to_owned()
+    })?;
+    let mut cmd = Command::new(linear);
+    if !target.linear_workspace.is_empty() {
+        cmd.args(["-w", &target.linear_workspace]);
+    }
+    cmd.args(["issue", "view", &target.linear_id, "--json"])
+        .stdin(Stdio::null());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("linear issue view failed: {e}"))?;
+    if !out.status.success() {
+        let err = if out.stderr.is_empty() {
+            String::from_utf8_lossy(&out.stdout)
+        } else {
+            String::from_utf8_lossy(&out.stderr)
+        };
+        return Err(format!("linear issue view failed:\n{err}"));
+    }
+    let issue = parse_linear_cli_json(&String::from_utf8_lossy(&out.stdout))?;
+    Ok(TabPayload::Linear(Box::new(issue)))
+}
+
+fn fetch_linear_graphql(identifier: &str, token: &AuthToken) -> Result<TabPayload, String> {
+    let endpoint = std::env::var("SUKIMA_LINEAR_ENDPOINT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| LINEAR_GRAPHQL_ENDPOINT.to_owned());
+    let body = serde_json::to_string(&linear_issue_graphql_body(identifier))
+        .map_err(|e| format!("Linear GraphQL serialize failed: {e}"))?;
+    let agent = http_agent();
+    let mut resp = agent
+        .post(&endpoint)
+        .header("Authorization", &token.linear_auth_header())
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "sukima/0.1")
+        .send(body)
+        .map_err(|e| format!("Linear GraphQL request failed: {e}"))?;
+    let raw = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Linear GraphQL read failed: {e}"))?;
+    let issue = parse_linear_graphql_json(&raw)?;
+    Ok(TabPayload::Linear(Box::new(issue)))
+}
+
+/// Post a comment to a GitHub PR/Issue or Linear Issue.
+pub fn post_comment(
+    target: &Target,
+    body: &str,
+    linear_issue_uuid: Option<&str>,
+) -> Result<(), String> {
+    match target.kind {
+        TargetKind::LinearIssue => {
+            if let Ok(raw_key) = std::env::var("LINEAR_API_KEY")
+                && let Some(token) = AuthToken::new(raw_key)
+                && let Some(uuid) = linear_issue_uuid
+                && !uuid.is_empty()
+            {
+                let endpoint = std::env::var("SUKIMA_LINEAR_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| LINEAR_GRAPHQL_ENDPOINT.to_owned());
+                let gql = serde_json::to_string(&linear_comment_graphql_body(uuid, body))
+                    .map_err(|e| format!("Linear comment serialize failed: {e}"))?;
+                let agent = http_agent();
+                let mut resp = agent
+                    .post(&endpoint)
+                    .header("Authorization", &token.linear_auth_header())
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "sukima/0.1")
+                    .send(gql)
+                    .map_err(|e| format!("Linear comment failed: {e}"))?;
+                let txt = resp.body_mut().read_to_string().unwrap_or_default();
+                if txt.contains("\"errors\"") {
+                    return Err("Linear GraphQL rejected comment".to_owned());
+                }
+                return Ok(());
+            }
+
+            let linear = find_bin("linear").ok_or_else(|| "linear CLI not found".to_owned())?;
+            let tmp = write_temp_comment(body)?;
+            let mut cmd = Command::new(linear);
+            if !target.linear_workspace.is_empty() {
+                cmd.args(["-w", &target.linear_workspace]);
+            }
+            cmd.args([
+                "issue",
+                "comment",
+                "add",
+                &target.linear_id,
+                "--body-file",
+                &tmp.to_string_lossy(),
+            ])
+            .stdin(Stdio::null());
+            let out = cmd.output();
+            let _ = std::fs::remove_file(&tmp);
+            let out = out.map_err(|e| format!("linear comment failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+        TargetKind::GitHubPr | TargetKind::GitHubIssue => {
+            let gh = find_bin("gh").ok_or_else(|| "gh CLI not found".to_owned())?;
+            let tmp = write_temp_comment(body)?;
+            let sub = if target.kind == TargetKind::GitHubPr {
+                "pr"
+            } else {
+                "issue"
+            };
+            let out = Command::new(gh)
+                .args([
+                    sub,
+                    "comment",
+                    &target.url,
+                    "--body-file",
+                    &tmp.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .output();
+            let _ = std::fs::remove_file(&tmp);
+            let out = out.map_err(|e| format!("gh comment failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+        TargetKind::Unknown => Err("Comments unsupported".to_owned()),
+    }
+}
+
+fn write_temp_comment(body: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::env::temp_dir().join(format!("sukima-comment-{}.md", std::process::id()));
+    std::fs::write(&path, format!("{body}\n")).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Download an inline image (attaching Linear auth ONLY when `should_attach_linear_token(url)`
+/// proves the host is `https://[*.]linear.app`), decode PNG/JPEG/WebP/GIF cross-platform,
+/// optionally downscale very large images, and return `(ImageDims, png_bytes)`.
+pub fn fetch_image_png(url: &str, linear_workspace: &str) -> Result<(ImageDims, Vec<u8>), String> {
+    let agent = http_agent();
+    let mut req = agent.get(url).header("User-Agent", "sukima/0.1");
+
+    // Security invariant: NEVER attach Linear token unless `should_attach_linear_token` passes!
+    if should_attach_linear_token(url)
+        && let Some(token) = resolve_linear_token(linear_workspace)
+    {
+        req = req.header("Authorization", &token.linear_auth_header());
+    }
+
+    let resp = req.call().map_err(|e| format!("image fetch failed: {e}"))?;
+    let mut raw = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take(MAX_IMAGE_BYTES)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("image read failed: {e}"))?;
+
+    decode_to_png(&raw)
+}
+
+/// Pure image decode + optional downscale + PNG re-encode (cross-platform, zero `sips`).
+pub fn decode_to_png(raw: &[u8]) -> Result<(ImageDims, Vec<u8>), String> {
+    let img = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| format!("image format error: {e}"))?
+        .decode()
+        .map_err(|e| format!("image decode error: {e}"))?;
+
+    let resized = if img.width() > MAX_DECODED_DIM || img.height() > MAX_DECODED_DIM {
+        img.resize(MAX_DECODED_DIM, MAX_DECODED_DIM, FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let dims = ImageDims {
+        width: resized.width(),
+        height: resized.height(),
+    };
+    let mut png_bytes = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .map_err(|e| format!("png encode error: {e}"))?;
+    Ok((dims, png_bytes))
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn fetch_image_never_sends_linear_auth_to_untrusted_host() {
+        // Generate a valid 2x2 PNG in memory.
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_clone = png.clone();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_clone.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&png_clone);
+            req
+        });
+
+        // Adversarial URL containing "linear.app" in path on an untrusted HTTP host.
+        let url = format!("http://{addr}/uploads.linear.app/test.png?linear.app");
+        let (dims, out_png) = fetch_image_png(&url, "acme").unwrap();
+        assert_eq!(
+            dims,
+            ImageDims {
+                width: 2,
+                height: 2
+            }
+        );
+        assert!(out_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let captured = srv.join().unwrap();
+        assert!(
+            !captured.to_ascii_lowercase().contains("authorization:"),
+            "untrusted host received Authorization header:\n{captured}"
+        );
+    }
+}

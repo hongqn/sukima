@@ -1,0 +1,38 @@
+# sukima-core decides and renders; it does no IO. Everything from the outside
+# world arrives as data or leaves as explicit Effect values, so the whole core
+# runs in microseconds and can be verified with Kani, proptest, and mutants.
+# (This file replaces the workspace clippy.toml for this crate, so it repeats it.)
+allow-unwrap-in-tests = true
+
+disallowed-types = [
+    { path = "std::fs::File", reason = "core does no IO: emit an Effect or pass bytes in" },
+    { path = "std::fs::OpenOptions", reason = "core does no IO: emit an Effect or pass bytes in" },
+    { path = "std::process::Command", reason = "core does no IO: shell crate runs external CLIs" },
+    { path = "std::net::TcpStream", reason = "core does no IO" },
+    { path = "std::net::TcpListener", reason = "core does no IO" },
+    { path = "std::os::unix::net::UnixStream", reason = "core does no IO" },
+    { path = "std::os::unix::net::UnixListener", reason = "core does no IO" },
+    { path = "std::time::SystemTime", reason = "pass timestamps in so tests control time" },
+    { path = "std::time::Instant", reason = "pass timestamps in so tests control time" },
+]
+
+disallowed-methods = [
+    { path = "std::fs::read", reason = "core does no IO" },
+    { path = "std::fs::read_to_string", reason = "core does no IO" },
+    { path = "std::fs::write", reason = "core does no IO" },
+    { path = "std::fs::remove_file", reason = "core does no IO" },
+    { path = "std::fs::create_dir_all", reason = "core does no IO" },
+    { path = "std::env::var", reason = "configuration is read by the shell crate" },
+    { path = "std::env::var_os", reason = "configuration is read by the shell crate" },
+    { path = "std::env::vars", reason = "configuration is read by the shell crate" },
+    { path = "std::thread::sleep", reason = "core does not wait" },
+    { path = "std::thread::spawn", reason = "threads belong to the shell crate" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "core does not write to stdout" },
+    { path = "std::eprintln", reason = "core does not write to stderr" },
+    { path = "std::print", reason = "core does not write to stdout" },
+    { path = "std::eprint", reason = "core does not write to stderr" },
+    { path = "std::dbg", reason = "core does not log" },
+]

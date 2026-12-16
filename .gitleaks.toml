@@ -1,0 +1,16 @@
+# Secret scanning (pre-commit hook and CI): gitleaks' default rules, plus
+# Linear API keys and personal home paths.
+title = "sukima"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "linear-api-key"
+description = "A Linear personal API key (lin_api_...)."
+regex = '''\blin_api_[A-Za-z0-9]{20,}\b'''
+keywords = ["lin_api_"]
+
+[[rules.allowlists]]
+description = "Made-up keys used by unit/e2e tests"
+regexes = ['''lin_api_test_00000000000000000000''']

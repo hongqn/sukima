@@ -1,0 +1,5 @@
+# cargo-mutants configuration for sukima-core.
+# Kani proof harnesses are checked by `cargo xtask kani`, not `cargo test`.
+exclude_re = [
+    "kani_proofs::",
+]

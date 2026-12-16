@@ -1,0 +1,27 @@
+[package]
+name = "sukima-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure functional core for sukima: parsers, renderers, protocol encoders, and TUI state machine"
+readme = "../../README.md"
+keywords = ["tui", "github", "linear", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+base64.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "sukima"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+readme = "../../README.md"
+keywords = ["tui", "github", "linear", "terminal", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+sukima-core.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+image.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+
+[lints]
+workspace = true

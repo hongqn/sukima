@@ -1,0 +1,5 @@
+/target
+/mutants.out*
+*.DS_Store
+/spec/states
+/spec/*.old

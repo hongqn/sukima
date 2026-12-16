@@ -1,0 +1,18 @@
+---
+source: crates/sukima-core/tests/snapshots.rs
+expression: plain
+---
+╭──────────────────────────────────────────────────────────────────────────╮
+│ PR #7   OPEN   by @alice  3h ago  CHANGES REQUESTED                      │
+│ Enforce epoch guard on async tab prefetches                              │
+│ feat/dev-42-epoch-guard → main   +142 -18 (4 files)                      │
+│  verified                                                                │
+╰──────────────────────────────────────────────────────────────────────────╯
+
+☑ TLA+ model
+☐ E2E test
+
+─── Activity (1) ──────────────────────────────────────────────────────────
+
+@bob  CHANGES REQUESTED  1h ago
+  Please add a replay test for the Naive.cfg trace.

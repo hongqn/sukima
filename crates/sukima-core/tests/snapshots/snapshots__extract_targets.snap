@@ -1,0 +1,30 @@
+---
+source: crates/sukima-core/tests/snapshots.rs
+expression: links
+---
+[
+  {
+    "id": "https://linear.app/acme/issue/ENG-9/spec",
+    "title": "Linear ENG-9",
+    "subtitle": "https://linear.app/acme/issue/ENG-9/spec",
+    "icon": "tag",
+    "detail": "Linear",
+    "kind": "linear_issue"
+  },
+  {
+    "id": "DEV-42",
+    "title": "Linear DEV-42",
+    "subtitle": "Issue ID detected on screen",
+    "icon": "tag",
+    "detail": "Linear",
+    "kind": "linear_issue"
+  },
+  {
+    "id": "https://github.com/acme/sukima/pull/7",
+    "title": "PR #7 · acme/sukima",
+    "subtitle": "https://github.com/acme/sukima/pull/7",
+    "icon": "branch",
+    "detail": "GitHub PR",
+    "kind": "git_hub_pr"
+  }
+]
