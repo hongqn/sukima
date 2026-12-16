@@ -75,6 +75,8 @@ pub struct LinearSubIssue {
 pub struct LinearAttachment {
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +178,7 @@ query SukimaIssue($id: String!) {
       nodes { identifier title state { name color } }
     }
     attachments(first: 50) {
-      nodes { title url }
+      nodes { title url metadata }
     }
     comments(first: 100) {
       nodes {
@@ -277,6 +279,7 @@ fn parse_linear_object(v: &Value) -> Result<LinearIssue, String> {
         .map(|a| LinearAttachment {
             title: str_field(a, "title"),
             url: str_field(a, "url"),
+            status: nested_str(a, "metadata", "status"),
         })
         .collect();
 
@@ -572,7 +575,25 @@ pub fn extract_linked_items(
                 }
             }
             for att in &issue.attachments {
-                if !att.url.is_empty() {
+                if att.url.is_empty() {
+                    continue;
+                }
+                let parsed = Target::parse(&att.url, &ws);
+                if parsed.kind == TargetKind::GitHubPr
+                    && let Some(num) = parsed.number
+                {
+                    let base = format!("PR #{num} · {}/{}", parsed.owner, parsed.repo);
+                    let title = att.title.trim();
+                    let label = if title.is_empty()
+                        || title.eq_ignore_ascii_case(&format!("PR #{num}"))
+                        || title.eq_ignore_ascii_case(&format!("#{num}"))
+                    {
+                        base
+                    } else {
+                        format!("{base} — {title}")
+                    };
+                    add(parsed.canonical_id(), parsed.url, label, "PR");
+                } else {
                     blobs.push(att.url.clone());
                 }
             }
@@ -725,5 +746,45 @@ mod tests {
         assert_eq!((files[0].added, files[0].removed), (1, 1));
         let idx = index_diff_files(&["header".into(), "modified: src/lib.rs".into()], &files);
         assert_eq!(idx[0].line, 1);
+    }
+
+    #[test]
+    fn parses_linear_attachment_status_and_extracts_pr_link_title() {
+        let raw = r##"{
+            "data": {
+                "issue": {
+                    "id": "u1",
+                    "identifier": "DEV-10",
+                    "title": "Demo",
+                    "url": "https://linear.app/acme/issue/DEV-10",
+                    "state": { "name": "In Progress", "color": "#f2c94c" },
+                    "attachments": {
+                        "nodes": [
+                            {
+                                "title": "Fix auth race",
+                                "url": "https://github.com/acme/api/pull/42",
+                                "metadata": { "status": "merged" }
+                            },
+                            {
+                                "title": "Design doc",
+                                "url": "https://docs.example.com/spec"
+                            }
+                        ]
+                    }
+                }
+            }
+        }"##;
+        let issue = parse_linear_graphql_json(raw).unwrap();
+        assert_eq!(issue.attachments.len(), 2);
+        assert_eq!(issue.attachments[0].status, "merged");
+        assert_eq!(issue.attachments[1].status, "");
+
+        let cur = Target::parse("https://linear.app/acme/issue/DEV-10", "");
+        let links =
+            extract_linked_items(&TabPayload::Linear(Box::new(issue)), &cur, &BTreeSet::new());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].tag, "PR");
+        assert_eq!(links[0].label, "PR #42 · acme/api — Fix auth race");
+        assert_eq!(links[0].target, "https://github.com/acme/api/pull/42");
     }
 }

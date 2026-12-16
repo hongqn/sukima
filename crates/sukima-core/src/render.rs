@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::kitty::{CellMetrics, ImagePlacement};
 use crate::markdown::{ImageSlot, MarkdownOpts, render_markdown};
 use crate::model::{GitHubItem, LinearComment, LinearIssue};
-use crate::target::TargetKind;
+use crate::target::{Target, TargetKind};
 use std::collections::BTreeSet;
 
 /// Rendered lines + structural jump anchors + Kitty image placements.
@@ -318,22 +318,74 @@ where
     }
 
     if !issue.attachments.is_empty() {
-        doc.lines.push(format!(
-            "{C_H3}Attachments ({}){RST}",
-            issue.attachments.len()
-        ));
+        let mut prs = Vec::new();
+        let mut other_atts = Vec::new();
         for att in &issue.attachments {
-            let lbl = if att.title.is_empty() {
-                att.url.as_str()
+            let parsed = Target::parse(&att.url, workspace);
+            if parsed.kind == TargetKind::GitHubPr
+                && let Some(num) = parsed.number
+            {
+                prs.push((att, parsed, num));
             } else {
-                att.title.as_str()
-            };
-            doc.lines.extend(wrap_ansi_line(
-                &format!("  🔗 {}", osc8(&att.url, lbl, None)),
-                width,
-            ));
+                other_atts.push((att, parsed));
+            }
         }
-        doc.lines.push(String::new());
+
+        if !prs.is_empty() {
+            doc.lines
+                .push(format!("{C_H3}Pull Requests ({}){RST}", prs.len()));
+            for (att, parsed, num) in prs {
+                let pr_ref = format!("{}/{}#{num}", parsed.owner, parsed.repo);
+                let pr_link = osc8(&att.url, &pr_ref, Some(&format!("{BOLD}{C_CYAN}")));
+                let status_pill = pr_status_pill(&att.status);
+                let title = clean_attachment_title(&att.title, num, &pr_ref);
+                let mut row = format!("  {pr_link}");
+                if !status_pill.is_empty() {
+                    row.push(' ');
+                    row.push_str(&status_pill);
+                }
+                if !title.is_empty() {
+                    row.push(' ');
+                    if status_pill.is_empty() {
+                        row.push(' ');
+                    }
+                    row.push_str(title);
+                }
+                doc.lines.extend(wrap_ansi_line(&row, width));
+            }
+            doc.lines.push(String::new());
+        }
+
+        if !other_atts.is_empty() {
+            doc.lines
+                .push(format!("{C_H3}Attachments ({}){RST}", other_atts.len()));
+            for (att, parsed) in other_atts {
+                if parsed.kind == TargetKind::GitHubIssue
+                    && let Some(num) = parsed.number
+                {
+                    let gh_ref = format!("{}/{}#{num}", parsed.owner, parsed.repo);
+                    let gh_link = osc8(&att.url, &gh_ref, Some(&format!("{BOLD}{C_CYAN}")));
+                    let title = clean_attachment_title(&att.title, num, &gh_ref);
+                    let row = if title.is_empty() {
+                        format!("  🔗 {gh_link}")
+                    } else {
+                        format!("  🔗 {gh_link}  {title}")
+                    };
+                    doc.lines.extend(wrap_ansi_line(&row, width));
+                } else {
+                    let lbl = if att.title.is_empty() {
+                        att.url.as_str()
+                    } else {
+                        att.title.as_str()
+                    };
+                    doc.lines.extend(wrap_ansi_line(
+                        &format!("  🔗 {}", osc8(&att.url, lbl, None)),
+                        width,
+                    ));
+                }
+            }
+            doc.lines.push(String::new());
+        }
     }
 
     if !issue.description.trim().is_empty() {
@@ -581,6 +633,30 @@ where
     }
 
     doc
+}
+
+fn pr_status_pill(status: &str) -> String {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "merged" => pill("MERGED", Some("#8957e5"), (137, 87, 229)),
+        "closed" => pill("CLOSED", Some("#cf222e"), (207, 34, 46)),
+        "draft" => pill("DRAFT", Some("#656d76"), (101, 109, 118)),
+        "open" | "inreview" | "in_review" => pill("OPEN", Some("#2da44e"), (45, 164, 78)),
+        other => pill(&other.to_ascii_uppercase(), None, (94, 129, 172)),
+    }
+}
+
+fn clean_attachment_title<'a>(raw_title: &'a str, num: u64, gh_ref: &str) -> &'a str {
+    let t = raw_title.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case(gh_ref)
+        || t.eq_ignore_ascii_case(&format!("#{num}"))
+        || t.eq_ignore_ascii_case(&format!("PR #{num}"))
+    {
+        ""
+    } else {
+        t
+    }
 }
 
 fn push_card_lines(lines: &mut Vec<String>, content: &str, inner_w: usize) {

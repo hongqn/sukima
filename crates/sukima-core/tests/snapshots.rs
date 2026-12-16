@@ -45,10 +45,18 @@ fn snapshot_linear_issue_card_with_collapsed_and_threaded_comments() {
             state_name: "Done".into(),
             state_color: "#2da44e".into(),
         }],
-        attachments: vec![LinearAttachment {
-            title: "PR #7".into(),
-            url: "https://github.com/acme/sukima/pull/7".into(),
-        }],
+        attachments: vec![
+            LinearAttachment {
+                title: "Enforce epoch guard".into(),
+                url: "https://github.com/acme/sukima/pull/7".into(),
+                status: "open".into(),
+            },
+            LinearAttachment {
+                title: "Architecture RFC".into(),
+                url: "https://docs.example.com/rfc-42".into(),
+                status: String::new(),
+            },
+        ],
         comments: vec![
             LinearComment {
                 id: "c1".into(),

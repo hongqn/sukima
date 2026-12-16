@@ -12,8 +12,11 @@ expression: plain
 Sub-issues (1)
   DEV-43  Done  Add Kani proofs
 
+Pull Requests (1)
+  acme/sukima#7  OPEN  Enforce epoch guard
+
 Attachments (1)
-  🔗 PR #7
+  🔗 Architecture RFC
 
 ▌ Summary
 
