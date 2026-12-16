@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sukima_core::ansi::osc52_copy_seq;
 use sukima_core::app::{AppEvent, AppState, Effect, PersistedHistoryEntry};
 use sukima_core::config::Config;
@@ -151,12 +151,16 @@ fn run_interactive(target: Target, config: Config) -> Result<(), String> {
     let mut parser = InputParser::new();
     let mut gpu_cache = ImageGpuCache::new();
     let mut last_size = (cols, rows, cell);
+    let mut last_frame = String::new();
+    let poll_interval = (app.config.refresh_interval_secs > 0)
+        .then(|| Duration::from_secs(app.config.refresh_interval_secs));
+    let mut last_poll = Instant::now();
 
     // Dispatch initial effects (Overview + background PR Diff/Checks prefetch).
-    if dispatch_effects(init_effects, &app, &tx, &mut stdout)? {
+    if dispatch_effects(init_effects, &app, &tx, &mut stdout, &mut last_frame)? {
         return Ok(());
     }
-    draw_frame(&mut app, &mut gpu_cache, &mut stdout)?;
+    draw_frame(&mut app, &mut gpu_cache, &mut stdout, &mut last_frame)?;
 
     loop {
         let msg = rx.recv_timeout(Duration::from_millis(50));
@@ -173,6 +177,13 @@ fn run_interactive(target: Target, config: Config) -> Result<(), String> {
                 cell: cur_size.2,
             }));
             need_redraw = true;
+        }
+
+        // Trigger silent background refresh at the configured interval.
+        if poll_interval.is_some_and(|iv| last_poll.elapsed() >= iv) {
+            last_poll = Instant::now();
+            app.set_now_unix(now_unix());
+            pending_effects.extend(app.handle(AppEvent::PollTick));
         }
 
         match msg {
@@ -223,12 +234,19 @@ fn run_interactive(target: Target, config: Config) -> Result<(), String> {
             }
         }
 
-        if !pending_effects.is_empty() && dispatch_effects(pending_effects, &app, &tx, &mut stdout)?
-        {
-            break;
+        if !pending_effects.is_empty() {
+            if pending_effects
+                .iter()
+                .any(|e| matches!(e, Effect::FetchTab { .. }))
+            {
+                last_poll = Instant::now();
+            }
+            if dispatch_effects(pending_effects, &app, &tx, &mut stdout, &mut last_frame)? {
+                break;
+            }
         }
         if need_redraw {
-            draw_frame(&mut app, &mut gpu_cache, &mut stdout)?;
+            draw_frame(&mut app, &mut gpu_cache, &mut stdout, &mut last_frame)?;
         }
     }
 
@@ -239,12 +257,18 @@ fn draw_frame(
     app: &mut AppState,
     gpu_cache: &mut ImageGpuCache,
     stdout: &mut std::io::Stdout,
+    last_frame: &mut String,
 ) -> Result<(), String> {
     let frame = app.render_frame(|url| gpu_cache.prepare_for_frame(url));
+    if frame == *last_frame {
+        return Ok(());
+    }
     stdout
         .write_all(frame.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    *last_frame = frame;
+    Ok(())
 }
 
 fn dispatch_effects(
@@ -252,6 +276,7 @@ fn dispatch_effects(
     app: &AppState,
     tx: &mpsc::Sender<RuntimeMsg>,
     stdout: &mut std::io::Stdout,
+    last_frame: &mut String,
 ) -> Result<bool, String> {
     for eff in effects {
         match eff {
@@ -329,6 +354,7 @@ fn dispatch_effects(
                 };
                 let (ok, message) =
                     run_editor_comment(&target, linear_uuid.as_deref(), app.mouse_enabled, stdout);
+                last_frame.clear();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::CommentPosted { ok, message }));
             }
         }

@@ -92,18 +92,30 @@ SelectTab(nextTab) ==
     /\ tab' = nextTab
     /\ UNCHANGED <<target, epoch, tabGen, cache, loading, inflight, history>>
 
-(* User presses `r` (refresh) or posts a comment, invalidating the active tab. *)
+(* User presses `r` (refresh) or posts a comment, revalidating the active tab
+   in-place without wiping already-cached content. *)
 RefreshActiveTab ==
     /\ tabGen[tab] < MaxGen
     /\ LET nextG == tabGen[tab] + 1 IN
        /\ tabGen' = [tabGen EXCEPT ![tab] = nextG]
-       /\ cache' = [cache EXCEPT ![tab] = EmptySlot]
        /\ loading' = [loading EXCEPT ![tab] = TRUE]
        /\ inflight' = inflight \cup { Req(epoch, nextG, target, tab) }
-    /\ UNCHANGED <<target, tab, epoch, history>>
+    /\ UNCHANGED <<target, tab, epoch, cache, history>>
 
-(* Any in-flight async fetch completes (possibly out-of-order, ok or error payload). *)
-CompleteFetch(req) ==
+(* Periodic background poll tick: silently revalidates the active tab once
+   the previous fetch has settled, keeping cached content visible (zero flicker). *)
+PollRefresh ==
+    /\ cache[tab].present
+    /\ ~loading[tab]
+    /\ tabGen[tab] < MaxGen
+    /\ LET nextG == tabGen[tab] + 1 IN
+       /\ tabGen' = [tabGen EXCEPT ![tab] = nextG]
+       /\ loading' = [loading EXCEPT ![tab] = TRUE]
+       /\ inflight' = inflight \cup { Req(epoch, nextG, target, tab) }
+    /\ UNCHANGED <<target, tab, epoch, cache, history>>
+
+(* Any in-flight async fetch completes with a fresh payload (possibly out-of-order). *)
+CompleteFetchOk(req) ==
     /\ req \in inflight
     /\ inflight' = inflight \ {req}
     /\ IF CheckEpochAndGen
@@ -116,12 +128,30 @@ CompleteFetch(req) ==
               /\ loading' = [loading EXCEPT ![req.tab] = FALSE]
     /\ UNCHANGED <<target, tab, epoch, tabGen, history>>
 
+(* Any in-flight async fetch fails transiently: preserves existing cached content
+   so live polling never blanks the screen during an offline/rate-limit hiccup. *)
+CompleteFetchErr(req) ==
+    /\ req \in inflight
+    /\ inflight' = inflight \ {req}
+    /\ IF CheckEpochAndGen
+         THEN IF req.epoch = epoch /\ req.gen = tabGen[req.tab]
+                THEN /\ cache' = IF cache[req.tab].present
+                                   THEN cache
+                                   ELSE [cache EXCEPT ![req.tab] = FilledSlot(req.target, req.gen)]
+                     /\ loading' = [loading EXCEPT ![req.tab] = FALSE]
+                ELSE UNCHANGED <<cache, loading>>
+         ELSE /\ cache' = [cache EXCEPT ![req.tab] = FilledSlot(req.target, req.gen)]
+              /\ loading' = [loading EXCEPT ![req.tab] = FALSE]
+    /\ UNCHANGED <<target, tab, epoch, tabGen, history>>
+
 Next ==
     \/ \E t \in Targets : SwitchTarget(t)
     \/ GoBack
     \/ \E tb \in Tabs : SelectTab(tb)
     \/ RefreshActiveTab
-    \/ \E req \in inflight : CompleteFetch(req)
+    \/ PollRefresh
+    \/ \E req \in inflight : CompleteFetchOk(req)
+    \/ \E req \in inflight : CompleteFetchErr(req)
 
 Spec == Init /\ [][Next]_vars
 
@@ -130,9 +160,9 @@ NoCrossTargetCorruption ==
     \A tb \in Tabs :
         cache[tb].present => cache[tb].target = target
 
-NoStaleRefreshOverwrite ==
+CacheGenBounded ==
     \A tb \in Tabs :
-        cache[tb].present => cache[tb].gen = tabGen[tb]
+        cache[tb].present => cache[tb].gen <= tabGen[tb]
 
 NoOrphanLoading ==
     \A tb \in Tabs :
@@ -140,9 +170,12 @@ NoOrphanLoading ==
             \E req \in inflight :
                 req.epoch = epoch /\ req.gen = tabGen[tb] /\ req.target = target /\ req.tab = tb
 
-LoadedClearsLoading ==
-    \A tb \in Tabs :
-        cache[tb].present => ~loading[tb]
+(* Action safety property: within the same target epoch, a delayed older response
+   never regresses a cached tab back to an earlier refresh generation. *)
+NoStaleRefreshRegression ==
+    [][\A tb \in Tabs :
+        (epoch' = epoch /\ cache[tb].present /\ cache'[tb].present)
+        => cache'[tb].gen >= cache[tb].gen]_vars
 
 TypeOK ==
     /\ target \in Targets

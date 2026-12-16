@@ -90,6 +90,8 @@ pub struct Config {
     pub show_images: bool,
     /// Whether to capture SGR 1006 mouse wheel scrolling by default.
     pub mouse_wheel: bool,
+    /// Background auto-refresh interval in seconds while viewing (0 disables; clamped to 5..=3600).
+    pub refresh_interval_secs: u64,
 }
 
 impl Default for Config {
@@ -110,6 +112,7 @@ impl Default for Config {
             collapse_rules: Vec::new(),
             show_images: true,
             mouse_wheel: true,
+            refresh_interval_secs: 15,
         }
     }
 }
@@ -119,6 +122,9 @@ impl Config {
     pub fn from_toml(src: &str) -> Result<Self, String> {
         let mut cfg: Self = toml::from_str(src).map_err(|e| format!("invalid config.toml: {e}"))?;
         cfg.split_ratio = cfg.split_ratio.clamp(15, 85);
+        if cfg.refresh_interval_secs > 0 {
+            cfg.refresh_interval_secs = cfg.refresh_interval_secs.clamp(5, 3600);
+        }
         if cfg.viewer_label.trim().is_empty() {
             cfg.viewer_label = "sukima".to_owned();
         }
@@ -172,6 +178,7 @@ mod tests {
         assert_eq!(cfg.split_ratio, 48);
         assert!(cfg.show_images);
         assert!(cfg.mouse_wheel);
+        assert_eq!(cfg.refresh_interval_secs, 15);
         assert!(cfg.ignored_prefixes().contains("HTTP"));
         assert!(cfg.is_bot_author("dependabot[bot]"));
         assert!(cfg.is_bot_author("Linear"));
@@ -184,6 +191,7 @@ mod tests {
             default_linear_workspace = "acme"
             viewer_label = "   "
             split_ratio = 99
+            refresh_interval_secs = 2
             mux = "tmux"
             browser = "chrome"
             extra_ignored_prefixes = ["foo", ""]
@@ -196,8 +204,14 @@ mod tests {
         assert_eq!(cfg.default_linear_workspace, "acme");
         assert_eq!(cfg.viewer_label, "sukima");
         assert_eq!(cfg.split_ratio, 85);
+        assert_eq!(cfg.refresh_interval_secs, 5);
         assert_eq!(cfg.mux, MuxMode::Tmux);
         assert_eq!(cfg.browser, BrowserMode::Chrome);
+
+        let disabled = Config::from_toml("refresh_interval_secs = 0").unwrap();
+        assert_eq!(disabled.refresh_interval_secs, 0);
+        let high = Config::from_toml("refresh_interval_secs = 9999").unwrap();
+        assert_eq!(high.refresh_interval_secs, 3600);
         assert!(cfg.ignored_prefixes().contains("FOO"));
         assert_eq!(
             cfg.match_collapse_rule("CI-Bot", "## Run progress\nok"),

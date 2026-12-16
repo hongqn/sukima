@@ -21,7 +21,7 @@ Open a side-pane rift right next to your terminal or AI coding agent instead of 
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
   - **SGR 1006** mouse wheel scrolling with trackpad burst coalescing (`m` toggles for text selection)
 - **Rich PR & Issue workflows**:
-  - PR tabs: `1` Overview, `2`/`d` Diff (via `delta` when installed), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards
+  - PR tabs: `1` Overview, `2`/`d` Diff (via `delta` when installed), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
   - `f` changed-files jump overlay in Diff view
   - `[` / `]` jump between comments, `/` search (`n`/`N`), `t` toggle configurable collapsible bot/noise comments
   - `l` traverse linked PRs / Issues / sub-issues / parent / branch Linear IDs in-place, `O` / `:` / `Ctrl-k` jump directly to any issue or PR (`DEV-1234`, bare `1234`, `#42`, `pr#42`, `issue#42`, `owner/repo#42`, or URL), `Backspace` navigates back (persisted across invocations)
@@ -164,6 +164,7 @@ mux = "auto"      # auto | rex | tmux
 browser = "auto"  # auto | chrome | system
 show_images = true
 mouse_wheel = true
+refresh_interval_secs = 15  # live auto-refresh interval in seconds (0 to disable)
 
 # Collapse noisy bot comments by default (press `t` to expand)
 [[collapse_rules]]

@@ -62,6 +62,8 @@ pub enum AppEvent {
         ok: bool,
         message: String,
     },
+    /// Periodic background tick requesting a silent stale-while-revalidate refresh.
+    PollTick,
 }
 
 /// Side effects requested by the pure state machine.
@@ -256,6 +258,7 @@ impl AppState {
                     Vec::new()
                 }
             }
+            AppEvent::PollTick => self.on_poll_tick(),
             AppEvent::Input(ev) => self.on_input(ev),
         }
     }
@@ -284,8 +287,6 @@ impl AppState {
     fn refresh_tab(&mut self, tab: Tab) -> Vec<Effect> {
         let idx = tab.index();
         self.tab_gen[idx] = self.tab_gen[idx].saturating_add(1);
-        self.cache[idx] = None;
-        self.rendered_cache[idx] = None;
         self.loading[idx] = true;
         vec![Effect::FetchTab {
             epoch: self.epoch,
@@ -295,6 +296,30 @@ impl AppState {
             cols: self.cols,
             rows: self.rows,
         }]
+    }
+
+    fn poll_refresh_tab(&mut self, tab: Tab) -> Vec<Effect> {
+        let idx = tab.index();
+        if self.loading[idx] {
+            return Vec::new();
+        }
+        self.refresh_tab(tab)
+    }
+
+    fn on_poll_tick(&mut self) -> Vec<Effect> {
+        if self.config.refresh_interval_secs == 0
+            || !self.target.is_supported()
+            || self.goto_mode
+            || self.search_mode
+            || self.overlay.is_some()
+        {
+            return Vec::new();
+        }
+        let tab = self.active_tab;
+        if self.cache[tab.index()].is_none() {
+            return Vec::new();
+        }
+        self.poll_refresh_tab(tab)
     }
 
     fn on_fetch_completed(
@@ -309,6 +334,7 @@ impl AppState {
         if epoch != self.epoch || generation != self.tab_gen[idx] {
             return Vec::new();
         }
+        let had_cache = self.cache[idx].is_some();
         let payload = match result {
             Ok(p) => {
                 // Enrich target URL/workspace from fetched payload when opened via bare ID.
@@ -329,17 +355,48 @@ impl AppState {
                 p
             }
             Err(err) => {
-                self.status_msg = "Load error".to_owned();
-                TabPayload::Text(err)
+                self.loading[idx] = false;
+                if had_cache {
+                    // Preserve already-rendered content on transient refresh failures.
+                    if tab == self.active_tab && self.status_msg == "Refreshing…" {
+                        self.status_msg = "Refresh failed".to_owned();
+                    }
+                } else {
+                    self.status_msg = "Load error".to_owned();
+                    self.cache[idx] = Some(TabPayload::Text(err));
+                    self.rendered_cache[idx] = None;
+                }
+                return Vec::new();
             }
         };
 
-        self.cache[idx] = Some(payload);
         self.loading[idx] = false;
+        if self.cache[idx].as_ref() == Some(&payload) {
+            if tab == self.active_tab && self.status_msg == "Refreshing…" {
+                self.status_msg = "Up to date".to_owned();
+            }
+            return Vec::new();
+        }
+
+        let mut effects = Vec::new();
+        // When a PR's Overview code or state changes during a live refresh,
+        // also silently revalidate Diff and Checks so switching tabs stays fresh.
+        if had_cache
+            && self.target.kind == TargetKind::GitHubPr
+            && tab == Tab::Overview
+            && pr_code_or_state_changed(self.cache[idx].as_ref(), &payload)
+        {
+            effects.extend(self.poll_refresh_tab(Tab::Diff));
+            effects.extend(self.poll_refresh_tab(Tab::Checks));
+        }
+
+        self.cache[idx] = Some(payload);
         self.rendered_cache[idx] = None;
+        if had_cache && tab == self.active_tab {
+            self.status_msg = "Updated".to_owned();
+        }
 
         // Discover inline image URLs to download asynchronously.
-        let mut effects = Vec::new();
         if self.show_images {
             let doc = self.ensure_rendered(tab);
             let refs = doc.referenced_images.clone();
@@ -1203,6 +1260,22 @@ impl AppState {
     }
 }
 
+fn pr_code_or_state_changed(prev: Option<&TabPayload>, next: &TabPayload) -> bool {
+    match (prev, next) {
+        (Some(TabPayload::GitHub(a)), TabPayload::GitHub(b)) => {
+            a.additions != b.additions
+                || a.deletions != b.deletions
+                || a.changed_files != b.changed_files
+                || a.head_ref != b.head_ref
+                || a.base_ref != b.base_ref
+                || a.state != b.state
+                || a.is_draft != b.is_draft
+                || a.review_decision != b.review_decision
+        }
+        _ => false,
+    }
+}
+
 fn pop_word(buf: &mut String) {
     while buf.ends_with(|c: char| c.is_whitespace() || matches!(c, '/' | '-' | '#' | '!')) {
         buf.pop();
@@ -1503,5 +1576,173 @@ mod tests {
         let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Backspace)));
         assert_eq!(app.target.canonical_id(), "lin:DEV-205");
         assert_eq!(app.epoch, 4);
+    }
+
+    #[test]
+    fn poll_tick_revalidates_silently_preserves_cache_and_updates_on_change() {
+        let t1 = Target::parse("https://linear.app/acme/issue/DEV-10", "");
+        let (mut app, _) = AppState::new(
+            t1,
+            Config::default(),
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+
+        // Before initial fetch completes, PollTick does not pile up duplicate requests.
+        assert!(app.handle(AppEvent::PollTick).is_empty());
+
+        // Deliver initial payload and scroll down.
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Text("v1".into())),
+        });
+        app.scroll_pos[Tab::Overview.index()] = 5;
+
+        // First PollTick triggers gen=2 while preserving cached v1 (zero flicker).
+        let effs = app.handle(AppEvent::PollTick);
+        assert!(effs.iter().any(|e| matches!(
+            e,
+            Effect::FetchTab {
+                epoch: 1,
+                generation: 2,
+                tab: Tab::Overview,
+                ..
+            }
+        )));
+        assert_eq!(
+            app.cache[Tab::Overview.index()],
+            Some(TabPayload::Text("v1".into()))
+        );
+        // Second PollTick while gen=2 is in flight is skipped.
+        assert!(app.handle(AppEvent::PollTick).is_empty());
+
+        // Unchanged response clears loading without showing "Updated".
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 2,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Text("v1".into())),
+        });
+        assert!(!app.loading[Tab::Overview.index()]);
+        assert!(app.status_msg.is_empty());
+
+        // Transient error during PollTick (gen=3) preserves cached v1.
+        let _ = app.handle(AppEvent::PollTick);
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 3,
+            tab: Tab::Overview,
+            result: Err("network timeout".into()),
+        });
+        assert!(!app.loading[Tab::Overview.index()]);
+        assert_eq!(
+            app.cache[Tab::Overview.index()],
+            Some(TabPayload::Text("v1".into()))
+        );
+
+        // Changed response (gen=4) updates cache in place, preserves scroll, sets "Updated".
+        let _ = app.handle(AppEvent::PollTick);
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 4,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Text("v2".into())),
+        });
+        assert_eq!(
+            app.cache[Tab::Overview.index()],
+            Some(TabPayload::Text("v2".into()))
+        );
+        assert_eq!(app.scroll_pos[Tab::Overview.index()], 5);
+        assert_eq!(app.status_msg, "Updated");
+
+        // PollTick is paused during goto_mode and when refresh_interval_secs == 0.
+        app.goto_mode = true;
+        assert!(app.handle(AppEvent::PollTick).is_empty());
+        app.goto_mode = false;
+        app.config.refresh_interval_secs = 0;
+        assert!(app.handle(AppEvent::PollTick).is_empty());
+    }
+
+    #[test]
+    fn pr_overview_change_triggers_background_diff_and_checks_refresh() {
+        use crate::model::GitHubItem;
+
+        let make_pr = |additions: u64| {
+            TabPayload::GitHub(Box::new(GitHubItem {
+                kind: TargetKind::GitHubPr,
+                number: 42,
+                title: "Rate limiter".into(),
+                url: "https://github.com/acme/api/pull/42".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                author: "yuki".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                review_decision: String::new(),
+                base_ref: "main".into(),
+                head_ref: "feat/limiter".into(),
+                additions,
+                deletions: 5,
+                changed_files: 2,
+                labels: vec![],
+                body: String::new(),
+                timeline: vec![],
+            }))
+        };
+
+        let t1 = Target::parse("https://github.com/acme/api/pull/42", "");
+        let (mut app, _) = AppState::new(
+            t1,
+            Config::default(),
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        // Settle initial loads for all three PR tabs.
+        for (tab, payload) in [
+            (Tab::Overview, make_pr(10)),
+            (Tab::Diff, TabPayload::Text("diff1".into())),
+            (Tab::Checks, TabPayload::Text("checks1".into())),
+        ] {
+            let _ = app.handle(AppEvent::FetchCompleted {
+                epoch: 1,
+                generation: 1,
+                tab,
+                result: Ok(payload),
+            });
+        }
+
+        // Poll Overview and deliver updated additions -> should automatically revalidate Diff & Checks.
+        let _ = app.handle(AppEvent::PollTick);
+        let effs = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 2,
+            tab: Tab::Overview,
+            result: Ok(make_pr(25)),
+        });
+        assert!(effs.iter().any(|e| matches!(
+            e,
+            Effect::FetchTab {
+                epoch: 1,
+                generation: 2,
+                tab: Tab::Diff,
+                ..
+            }
+        )));
+        assert!(effs.iter().any(|e| matches!(
+            e,
+            Effect::FetchTab {
+                epoch: 1,
+                generation: 2,
+                tab: Tab::Checks,
+                ..
+            }
+        )));
     }
 }
