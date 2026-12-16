@@ -36,7 +36,7 @@ pub fn open_in_browser(url: &str, mode: BrowserMode) -> Result<String, String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        return Ok("Opened in browser".to_owned());
+        Ok("Opened in browser".to_owned())
     }
 
     #[cfg(target_os = "macos")]
