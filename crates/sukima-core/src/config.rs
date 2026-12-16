@@ -92,6 +92,12 @@ pub struct Config {
     pub mouse_wheel: bool,
     /// Background auto-refresh interval in seconds while viewing (0 disables; clamped to 5..=3600).
     pub refresh_interval_secs: u64,
+    /// macOS bundle ID of the fallback browser used by `SukimaOpener.app` for non-work URLs.
+    pub browser_bundle: String,
+    /// macOS bundle ID of the fallback Markdown app used by `SukimaOpener.app` (and `o` on `.md`).
+    pub markdown_app_bundle: String,
+    /// macOS terminal bundle IDs from which `SukimaOpener.app` routes clicks into `sukima open`.
+    pub terminal_bundles: Vec<String>,
 }
 
 impl Default for Config {
@@ -113,6 +119,9 @@ impl Default for Config {
             show_images: true,
             mouse_wheel: true,
             refresh_interval_secs: 15,
+            browser_bundle: "com.google.Chrome".to_owned(),
+            markdown_app_bundle: String::new(),
+            terminal_bundles: vec!["com.superlogical.rex".to_owned()],
         }
     }
 }

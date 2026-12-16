@@ -12,7 +12,7 @@ use sukima_core::ansi::clean_pty_text;
 use sukima_core::config::Config;
 use sukima_core::kitty::ImageDims;
 use sukima_core::model::{
-    GH_ISSUE_FIELDS, GH_PR_FIELDS, Tab, TabPayload, linear_comment_graphql_body,
+    GH_ISSUE_FIELDS, GH_PR_FIELDS, MarkdownDoc, Tab, TabPayload, linear_comment_graphql_body,
     linear_issue_graphql_body, parse_diff_files, parse_github_json, parse_linear_cli_json,
     parse_linear_graphql_json,
 };
@@ -127,9 +127,104 @@ pub fn fetch_tab(
     match target.kind {
         TargetKind::GitHubPr => fetch_github_pr(target, tab, cols),
         TargetKind::GitHubIssue => fetch_github_issue(target),
+        TargetKind::GitHubMarkdown => fetch_github_markdown(target),
         TargetKind::LinearIssue => fetch_linear_issue(target),
+        TargetKind::MarkdownFile => fetch_markdown_file(target),
         TargetKind::Unknown => Err(format!("Unsupported link: {}", target.raw)),
     }
+}
+
+fn fetch_markdown_file(target: &Target) -> Result<TabPayload, String> {
+    let expanded = expand_tilde(&target.file_path);
+    let path = std::path::PathBuf::from(&expanded);
+    let abs = std::fs::canonicalize(&path).unwrap_or(path);
+    let meta =
+        std::fs::metadata(&abs).map_err(|e| format!("Failed to open {}: {e}", abs.display()))?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err(format!(
+            "Markdown file too large ({} bytes): {}",
+            meta.len(),
+            abs.display()
+        ));
+    }
+    let content = std::fs::read_to_string(&abs)
+        .map_err(|e| format!("Failed to read {}: {e}", abs.display()))?;
+    let abs_str = abs.to_string_lossy().into_owned();
+    let title = abs
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.title.clone());
+    let base_dir = abs
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let url = format!("file://{abs_str}");
+    Ok(TabPayload::Markdown(Box::new(MarkdownDoc {
+        title,
+        subtitle: abs_str,
+        url,
+        base_dir,
+        content,
+    })))
+}
+
+fn fetch_github_markdown(target: &Target) -> Result<TabPayload, String> {
+    let gh = find_bin("gh").ok_or_else(|| "Error: `gh` CLI not found in PATH.".to_owned())?;
+    let endpoint = format!(
+        "repos/{}/{}/contents/{}?ref={}",
+        target.owner, target.repo, target.file_path, target.git_ref
+    );
+    let out = Command::new(&gh)
+        .args([
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            &endpoint,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("gh api failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh api failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let content = String::from_utf8_lossy(&out.stdout).into_owned();
+    let parent = sukima_core::target::parent_dir_of(&target.file_path)
+        .unwrap_or("")
+        .trim_matches('/');
+    let base_dir = if parent.is_empty() {
+        format!(
+            "https://raw.githubusercontent.com/{}/{}/{}",
+            target.owner, target.repo, target.git_ref
+        )
+    } else {
+        format!(
+            "https://raw.githubusercontent.com/{}/{}/{}/{parent}",
+            target.owner, target.repo, target.git_ref
+        )
+    };
+    Ok(TabPayload::Markdown(Box::new(MarkdownDoc {
+        title: target.title.clone(),
+        subtitle: format!(
+            "{}/{} @ {} · {}",
+            target.owner, target.repo, target.git_ref, target.file_path
+        ),
+        url: target.url.clone(),
+        base_dir,
+        content,
+    })))
+}
+
+pub fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return format!("{home}/{rest}");
+    }
+    path.to_owned()
 }
 
 fn fetch_github_pr(target: &Target, tab: Tab, cols: u16) -> Result<TabPayload, String> {
@@ -384,7 +479,9 @@ pub fn post_comment(
             }
             Ok(())
         }
-        TargetKind::Unknown => Err("Comments unsupported".to_owned()),
+        TargetKind::Unknown | TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
+            Err("Comments unsupported".to_owned())
+        }
     }
 }
 
@@ -398,6 +495,16 @@ fn write_temp_comment(body: &str) -> Result<std::path::PathBuf, String> {
 /// proves the host is `https://[*.]linear.app`), decode PNG/JPEG/WebP/GIF cross-platform,
 /// optionally downscale very large images, and return `(ImageDims, png_bytes)`.
 pub fn fetch_image_png(url: &str, linear_workspace: &str) -> Result<(ImageDims, Vec<u8>), String> {
+    if let Some(local_path) = url.strip_prefix("file://") {
+        let mut raw = Vec::new();
+        std::fs::File::open(local_path)
+            .map_err(|e| format!("local image open failed: {e}"))?
+            .take(MAX_IMAGE_BYTES)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("local image read failed: {e}"))?;
+        return decode_to_png(&raw);
+    }
+
     let agent = http_agent();
     let mut req = agent.get(url).header("User-Agent", "sukima/0.1");
 

@@ -291,7 +291,7 @@ esac
 
 #[test]
 fn setup_prints_all_three_integrations() {
-    for kind in ["rex", "hammerspoon", "tmux"] {
+    for kind in ["rex", "macos-opener", "hammerspoon", "tmux"] {
         let out = Command::new(sukima_bin())
             .args(["setup", kind])
             .stdin(Stdio::null())
@@ -300,6 +300,32 @@ fn setup_prints_all_three_integrations() {
         assert!(out.status.success(), "setup {kind} failed");
         assert!(!out.stdout.is_empty());
     }
+}
+
+#[test]
+fn renders_local_markdown_file_in_static_mode() {
+    let tmp = TempDir::new("local_md");
+    let md_path = tmp.path().join("plan.md");
+    fs::write(
+        &md_path,
+        "# Release Plan\n\n- [x] Ship Markdown viewer\n\n| Step | State |\n| --- | --- |\n| Build | Ready |\n",
+    )
+    .unwrap();
+
+    let out = Command::new(sukima_bin())
+        .arg(&md_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("plan.md"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Release Plan"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Ship Markdown viewer"), "stdout:\n{stdout}");
 }
 
 #[test]

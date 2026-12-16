@@ -131,6 +131,38 @@ fn open_in_rex(
             .unwrap_or_else(|| "sukima".to_owned());
         split.args(["--", &viewer_bin, target]);
     } else {
+        // If `target` is a local macOS temp Markdown file (e.g. downloaded by Rex when
+        // Cmd+Clicking a remote `file://...md` link), stage it onto the remote host via `rex cp`.
+        let mut effective_target = target.to_owned();
+        let clean_local = target.strip_prefix("file://").unwrap_or(target);
+        let local_path = std::path::Path::new(clean_local);
+        let in_temp = clean_local.starts_with("/tmp/")
+            || clean_local.starts_with("/private/tmp/")
+            || clean_local.starts_with("/var/folders/")
+            || clean_local.starts_with("/private/var/folders/");
+        if in_temp && local_path.is_file() && clean_local.to_ascii_lowercase().ends_with(".md") {
+            let fname = local_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "preview.md".to_owned());
+            let remote_tmp = format!("/tmp/sukima-{}-{fname}", std::process::id());
+            let cp_ok = rex_cmd(&rex, "local")
+                .args([
+                    "cp",
+                    "-s",
+                    &session_id,
+                    clean_local,
+                    &format!("{server_label}:{remote_tmp}"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if cp_ok {
+                effective_target = remote_tmp;
+            }
+        }
         // Remote launchd/systemd Rex daemons often omit ~/.local/bin from PATH.
         // Pass target as positional "$1" to avoid any shell interpolation.
         split.args([
@@ -139,7 +171,7 @@ fn open_in_rex(
             "-c",
             r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec sukima "$1""#,
             "sukima",
-            target,
+            &effective_target,
         ]);
     }
 

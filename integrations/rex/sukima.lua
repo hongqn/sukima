@@ -48,6 +48,11 @@ local function pick_screen_link(ctx, bin)
     return nil, "failed to read terminal screen: " .. tostring(err)
   end
 
+  local pwd_info = rex.block.call("com.superlogical.terminal", "pwd", {
+    block_id = ctx.block_id,
+  })
+  local cwd = (type(pwd_info) == "table" and type(pwd_info.pwd) == "string") and pwd_info.pwd or ""
+
   -- Write screen text to a private temp file and let `sukima extract` parse it.
   local tmp = os.tmpname()
   local wf = io.open(tmp, "w")
@@ -57,7 +62,12 @@ local function pick_screen_link(ctx, bin)
   wf:write(screen.content)
   wf:close()
 
-  local res = rex.exec({ bin, "extract", "--format", "json", "--file", tmp }, { timeout = 5 })
+  local extract_cmd = { bin, "extract", "--format", "json", "--file", tmp }
+  if cwd ~= "" then
+    table.insert(extract_cmd, "--cwd")
+    table.insert(extract_cmd, cwd)
+  end
+  local res = rex.exec(extract_cmd, { timeout = 5 })
   os.remove(tmp)
 
   if not res or not res.ok or not res.stdout then
@@ -73,8 +83,8 @@ local function pick_screen_link(ctx, bin)
   end
 
   local chosen, why = rex.ui.pick({
-    title = "Open PR / Linear Issue in Sukima",
-    placeholder = "Filter by PR #, repo, or Linear ID…",
+    title = "Open PR / Linear Issue / Markdown in Sukima",
+    placeholder = "Filter by PR #, repo, Linear ID, or .md file…",
     items = items,
   })
   if not chosen then

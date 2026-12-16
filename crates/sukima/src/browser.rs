@@ -2,23 +2,57 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use sukima_core::config::BrowserMode;
+use sukima_core::config::{BrowserMode, Config};
 use sukima_core::target::strip_browser_marker;
 #[cfg(target_os = "macos")]
 use sukima_core::target::{CanonicalKey, canonical_browser_key};
 
-/// Open `url` in a browser, reusing an existing Chrome tab on macOS when possible.
-pub fn open_in_browser(url: &str, mode: BrowserMode) -> Result<String, String> {
+/// Open `url` in a browser (reusing an existing Chrome tab on macOS when possible),
+/// or open a local `file://` Markdown file in the configured fallback Markdown app.
+pub fn open_in_browser(url: &str, config: &Config) -> Result<String, String> {
     let clean = strip_browser_marker(url.trim());
     if clean.is_empty() {
         return Err("No URL available".to_owned());
     }
 
+    if let Some(file_path) = clean.strip_prefix("file://") {
+        #[cfg(target_os = "macos")]
+        {
+            if !config.markdown_app_bundle.trim().is_empty() {
+                let _ = Command::new("/usr/bin/open")
+                    .args(["-b", config.markdown_app_bundle.trim(), file_path])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                return Ok(format!("Opened in {}", config.markdown_app_bundle.trim()));
+            }
+            let _ = Command::new("/usr/bin/open")
+                .args(["-a", "TextEdit", file_path])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return Ok("Opened in TextEdit".to_owned());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = config;
+            let opener = find_bin("xdg-open").ok_or_else(|| "xdg-open not found".to_owned())?;
+            let _ = Command::new(opener)
+                .arg(file_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return Ok("Opened file".to_owned());
+        }
+    }
+
+    let mode = config.browser;
+
     // If running inside a remote Rex session (or on headless Linux with `rex` CLI),
     // forward `#sukima-browser` to the local machine via `rex open`.
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = mode;
+        let _ = (mode, BrowserMode::Auto);
         if std::env::var_os("REX_SESSION").is_some()
             && let Some(rex) = find_bin("rex")
         {

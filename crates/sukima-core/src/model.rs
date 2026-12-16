@@ -138,11 +138,22 @@ pub struct DiffFile {
 pub enum TabPayload {
     Linear(Box<LinearIssue>),
     GitHub(Box<GitHubItem>),
+    Markdown(Box<MarkdownDoc>),
     Diff {
         rendered: String,
         files: Vec<DiffFile>,
     },
     Text(String),
+}
+
+/// Normalized local or GitHub Markdown document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownDoc {
+    pub title: String,
+    pub subtitle: String,
+    pub url: String,
+    pub base_dir: String,
+    pub content: String,
 }
 
 /// Item shown in the `l` linked-issues/PRs overlay.
@@ -619,6 +630,46 @@ pub fn extract_linked_items(
                 blobs.push(entry.body.clone());
             }
         }
+        TabPayload::Markdown(md) => {
+            for rel in extract_markdown_doc_links(&md.content) {
+                let resolved = if rel.starts_with("http://")
+                    || rel.starts_with("https://")
+                    || rel.starts_with("file://")
+                    || rel.starts_with('/')
+                {
+                    rel.to_owned()
+                } else if !md.base_dir.is_empty() {
+                    crate::target::normalize_join_path(&md.base_dir, rel)
+                } else if current.kind == TargetKind::GitHubMarkdown {
+                    let parent = crate::target::parent_dir_of(&current.file_path).unwrap_or("");
+                    let joined = crate::target::normalize_join_path(parent, rel);
+                    let clean = joined.trim_start_matches('/');
+                    format!(
+                        "https://github.com/{}/{}/blob/{}/{clean}",
+                        current.owner, current.repo, current.git_ref
+                    )
+                } else {
+                    continue;
+                };
+                let parsed = Target::parse(&resolved, &ws);
+                if parsed.is_supported() {
+                    let tag = match parsed.kind {
+                        TargetKind::GitHubPr => "PR",
+                        TargetKind::GitHubIssue => "GH",
+                        TargetKind::GitHubMarkdown | TargetKind::MarkdownFile => "MD",
+                        TargetKind::LinearIssue => "Linear",
+                        TargetKind::Unknown => "Link",
+                    };
+                    let target_str = if parsed.url.is_empty() {
+                        parsed.file_path.clone()
+                    } else {
+                        parsed.url.clone()
+                    };
+                    add(parsed.canonical_id(), target_str, parsed.title, tag);
+                }
+            }
+            blobs.push(md.content.clone());
+        }
         TabPayload::Diff { rendered, .. } => blobs.push(strip_ansi(rendered)),
         TabPayload::Text(t) => blobs.push(strip_ansi(t)),
     }
@@ -631,6 +682,7 @@ pub fn extract_linked_items(
         let tag = match link.kind {
             TargetKind::GitHubPr => "PR",
             TargetKind::GitHubIssue => "GH",
+            TargetKind::GitHubMarkdown | TargetKind::MarkdownFile => "MD",
             TargetKind::LinearIssue => "Linear",
             TargetKind::Unknown => "Link",
         };
@@ -641,6 +693,29 @@ pub fn extract_linked_items(
     }
 
     items
+}
+
+fn extract_markdown_doc_links(md: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = md.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            if let Some(rel_end) = md[start..].find(')') {
+                let raw = md[start..start + rel_end].trim();
+                let dest = raw.split_whitespace().next().unwrap_or("");
+                let dest = dest.trim_matches(|c| c == '<' || c == '>');
+                if !dest.is_empty() && !dest.starts_with('#') {
+                    out.push(dest);
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn extract_nodes(val: Option<&Value>) -> Vec<&Value> {

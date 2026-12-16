@@ -18,7 +18,9 @@ use crate::kitty::{
 };
 use crate::markdown::ImageSlot;
 use crate::model::{DiffFile, LinkedItem, Tab, TabPayload, extract_linked_items, index_diff_files};
-use crate::render::{RenderContext, RenderedDoc, render_github_item, render_linear_issue};
+use crate::render::{
+    RenderContext, RenderedDoc, render_github_item, render_linear_issue, render_markdown_doc,
+};
 use crate::target::{Target, TargetKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,6 +65,11 @@ pub enum AppEvent {
         ok: bool,
         message: String,
     },
+    /// Completed editing a local Markdown file in `$EDITOR`.
+    FileEdited {
+        ok: bool,
+        message: String,
+    },
     /// Periodic background tick requesting a silent stale-while-revalidate refresh.
     PollTick,
 }
@@ -85,6 +92,7 @@ pub enum Effect {
     CopyClipboard(String),
     OpenBrowser(String),
     LaunchEditor(Target),
+    EditFile(String),
     PersistHistory(Vec<PersistedHistoryEntry>),
     SetMouse(bool),
     Quit,
@@ -267,6 +275,14 @@ impl AppState {
                     Vec::new()
                 }
             }
+            AppEvent::FileEdited { ok, message } => {
+                self.status_msg = message;
+                if ok {
+                    self.refresh_tab(Tab::Overview)
+                } else {
+                    Vec::new()
+                }
+            }
             AppEvent::PollTick => self.on_poll_tick(),
             AppEvent::Input(ev) => self.on_input(ev),
         }
@@ -359,6 +375,9 @@ impl AppState {
                     TabPayload::GitHub(gh) if !gh.url.is_empty() => {
                         self.target.url = gh.url.clone();
                     }
+                    TabPayload::Markdown(md) if !md.url.is_empty() => {
+                        self.target.url = md.url.clone();
+                    }
                     _ => {}
                 }
                 p
@@ -403,6 +422,11 @@ impl AppState {
         self.rendered_cache[idx] = None;
         if had_cache && tab == self.active_tab {
             self.status_msg = "Updated".to_owned();
+        } else if !had_cache
+            && tab == Tab::Overview
+            && let Some(ln) = self.target.line_hint
+        {
+            self.scroll_pos[idx] = ln.saturating_sub(1);
         }
 
         // Discover inline image URLs to download asynchronously.
@@ -589,7 +613,20 @@ impl AppState {
                     Vec::new()
                 }
                 KeyEvent::Backspace => self.go_back(),
-                KeyEvent::Char('c') => vec![Effect::LaunchEditor(self.target.clone())],
+                KeyEvent::Char('c')
+                    if matches!(
+                        self.target.kind,
+                        TargetKind::GitHubPr | TargetKind::GitHubIssue | TargetKind::LinearIssue
+                    ) =>
+                {
+                    vec![Effect::LaunchEditor(self.target.clone())]
+                }
+                KeyEvent::Char('e')
+                    if self.target.kind == TargetKind::MarkdownFile
+                        && !self.target.file_path.is_empty() =>
+                {
+                    vec![Effect::EditFile(self.target.file_path.clone())]
+                }
                 KeyEvent::Char('f') if self.target.kind == TargetKind::GitHubPr => {
                     self.active_tab = Tab::Diff;
                     let mut effects = Vec::new();
@@ -1007,6 +1044,9 @@ impl AppState {
                 Some(TabPayload::GitHub(item)) => render_github_item(item, ctx, |u| {
                     self.images.get(u).copied().unwrap_or(ImageSlot::Loading)
                 }),
+                Some(TabPayload::Markdown(md)) => render_markdown_doc(md, ctx, |u| {
+                    self.images.get(u).copied().unwrap_or(ImageSlot::Loading)
+                }),
                 Some(TabPayload::Diff { rendered, .. }) => wrap_text_doc(rendered, cols),
                 Some(TabPayload::Text(text)) => wrap_text_doc(text, cols),
                 None => RenderedDoc::default(),
@@ -1244,6 +1284,10 @@ impl AppState {
                     TargetKind::GitHubIssue => {
                         " Goto: █   (#42, pr#42, DEV-123, URL · Enter:Go  Esc:Cancel)".to_owned()
                     }
+                    TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
+                        " Goto: █   (README.md, DEV-123, PR#42, URL · Enter:Go  Esc:Cancel)"
+                            .to_owned()
+                    }
                     TargetKind::Unknown => {
                         " Goto: █   (DEV-123, owner/repo#42, URL · Enter:Go  Esc:Cancel)".to_owned()
                     }
@@ -1275,6 +1319,12 @@ impl AppState {
                 }
                 TargetKind::LinearIssue => {
                     " [/]:Cmt t:Fold /:Find l:Links O:Go c:Cmt i:Img m:Mouse o:Web ?:Help q:Quit"
+                }
+                TargetKind::MarkdownFile => {
+                    " /:Find l:Links O:Go e:Edit y:Copy i:Img m:Mouse o:Open ?:Help q:Quit"
+                }
+                TargetKind::GitHubMarkdown => {
+                    " /:Find l:Links O:Go y:Copy i:Img m:Mouse o:Web ?:Help q:Quit"
                 }
                 _ => " [/]:Cmt /:Find l:Links O:Go c:Cmt y:Copy i:Img o:Web ?:Help q:Quit",
             };
@@ -1620,9 +1670,9 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
         (
             "Actions",
             &[
-                ("c", "Post comment via $EDITOR"),
-                ("y", "Copy URL to clipboard (OSC 52)"),
-                ("o", "Open in browser (Chrome tab dedup)"),
+                ("c / e", "Comment via $EDITOR / edit local .md"),
+                ("y", "Copy URL or path to clipboard (OSC 52)"),
+                ("o", "Open in browser or default Markdown app"),
                 ("r", "Refresh now (auto-refreshes live)"),
                 ("?", "Toggle this shortcuts overlay"),
                 ("q / Ctrl-c", "Quit"),

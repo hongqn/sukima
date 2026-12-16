@@ -38,6 +38,7 @@ pub struct MarkdownOpts<'a> {
     pub ignored_prefixes: &'a BTreeSet<String>,
     pub show_images: bool,
     pub cell: CellMetrics,
+    pub image_base_dir: Option<&'a str>,
 }
 
 /// Render Markdown into styled terminal lines plus Kitty image placements.
@@ -53,15 +54,7 @@ where
     let parser = Parser::new_ext(md, md_opts);
 
     let mut out = RenderedMarkdown::default();
-    let mut state = MdState::new(
-        eff_w,
-        opts.indent,
-        indent_w,
-        opts.linear_workspace,
-        opts.ignored_prefixes,
-        opts.show_images,
-        opts.cell,
-    );
+    let mut state = MdState::new(opts, eff_w, indent_w);
 
     for event in parser {
         state.handle_event(event, &image_lookup, &mut out);
@@ -87,6 +80,7 @@ struct MdState<'a> {
     ignored_prefixes: &'a BTreeSet<String>,
     show_images: bool,
     cell: CellMetrics,
+    image_base_dir: Option<&'a str>,
 
     inline_buf: String,
     bold: bool,
@@ -113,23 +107,16 @@ struct MdState<'a> {
 }
 
 impl<'a> MdState<'a> {
-    fn new(
-        eff_w: usize,
-        indent: &'a str,
-        indent_w: usize,
-        ws: &'a str,
-        ignored_prefixes: &'a BTreeSet<String>,
-        show_images: bool,
-        cell: CellMetrics,
-    ) -> Self {
+    fn new(opts: MarkdownOpts<'a>, eff_w: usize, indent_w: usize) -> Self {
         Self {
             eff_w,
-            indent,
+            indent: opts.indent,
             indent_w,
-            ws,
-            ignored_prefixes,
-            show_images,
-            cell,
+            ws: opts.linear_workspace,
+            ignored_prefixes: opts.ignored_prefixes,
+            show_images: opts.show_images,
+            cell: opts.cell,
+            image_base_dir: opts.image_base_dir,
             inline_buf: String::new(),
             bold: false,
             italic: false,
@@ -490,9 +477,27 @@ impl<'a> MdState<'a> {
     where
         F: Fn(&str) -> ImageSlot,
     {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        let resolved_url = if url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("file://")
+        {
+            url.to_owned()
+        } else if url.starts_with('/') {
+            format!("file://{url}")
+        } else if let Some(base) = self.image_base_dir {
+            if base.starts_with("http://") || base.starts_with("https://") {
+                format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    url.trim_start_matches("./")
+                )
+            } else {
+                format!("file://{}", crate::target::normalize_join_path(base, url))
+            }
+        } else {
             return;
-        }
+        };
+        let url = resolved_url.as_str();
         if !out.referenced_images.iter().any(|u| u == url) {
             out.referenced_images.push(url.to_owned());
         }
@@ -772,6 +777,7 @@ fn main() {}
                 ignored_prefixes: &ignored,
                 show_images: true,
                 cell: CellMetrics::default(),
+                image_base_dir: None,
             },
             |_| {
                 ImageSlot::Ready(ImageDims {

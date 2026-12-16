@@ -34,6 +34,9 @@ local function is_tracked_work_link(url)
   if url:match("^https?://github%.com/[^/]+/[^/]+/issues/%d+") then
     return true
   end
+  if url:match("^https?://github%.com/[^/]+/[^/]+/blob/[^/]+/.+%.md") or url:match("^https?://github%.com/[^/]+/[^/]+/blob/[^/]+/.+%.markdown") then
+    return true
+  end
   if url:match("^https?://linear%.app/[^/]+/issue/[%a][%w]*%-%d+") then
     return true
   end

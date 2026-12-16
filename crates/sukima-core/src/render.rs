@@ -8,7 +8,7 @@ use crate::ansi::{
 use crate::config::Config;
 use crate::kitty::{CellMetrics, ImagePlacement};
 use crate::markdown::{ImageSlot, MarkdownOpts, render_markdown};
-use crate::model::{GitHubItem, LinearComment, LinearIssue};
+use crate::model::{GitHubItem, LinearComment, LinearIssue, MarkdownDoc};
 use crate::target::{Target, TargetKind};
 use std::collections::BTreeSet;
 
@@ -213,6 +213,59 @@ pub struct RenderContext<'a> {
     pub now_unix: i64,
 }
 
+/// Render a local or GitHub Markdown document with a compact header card.
+#[must_use]
+pub fn render_markdown_doc<F>(
+    doc_in: &MarkdownDoc,
+    ctx: RenderContext<'_>,
+    image_lookup: F,
+) -> RenderedDoc
+where
+    F: Fn(&str) -> ImageSlot,
+{
+    let width = ctx.width.max(28);
+    let inner_w = width.saturating_sub(4).max(24);
+    let mut doc = RenderedDoc::default();
+
+    doc.lines
+        .push(format!("{C_BORDER}╭{}╮{RST}", "─".repeat(width - 2)));
+    let title_styled = if doc_in.url.is_empty() {
+        format!("{BOLD}{C_CYAN}{}{RST}", doc_in.title)
+    } else {
+        osc8(&doc_in.url, &doc_in.title, Some(&format!("{BOLD}{C_CYAN}")))
+    };
+    push_card_lines(&mut doc.lines, &title_styled, inner_w);
+    if !doc_in.subtitle.is_empty() && doc_in.subtitle != doc_in.title {
+        push_card_lines(
+            &mut doc.lines,
+            &format!("{C_MUTED}{}{RST}", doc_in.subtitle),
+            inner_w,
+        );
+    }
+    doc.lines
+        .push(format!("{C_BORDER}╰{}╯{RST}", "─".repeat(width - 2)));
+    doc.lines.push(String::new());
+
+    if !doc_in.content.trim().is_empty() {
+        let md = render_markdown(
+            &doc_in.content,
+            MarkdownOpts {
+                width,
+                linear_workspace: ctx.workspace,
+                indent: "",
+                ignored_prefixes: ctx.ignored_prefixes,
+                show_images: ctx.show_images,
+                cell: ctx.cell,
+                image_base_dir: (!doc_in.base_dir.is_empty()).then_some(doc_in.base_dir.as_str()),
+            },
+            &image_lookup,
+        );
+        append_md(&mut doc, md);
+    }
+
+    doc
+}
+
 /// Render a Linear issue into TrueColor cards, sub-issues, attachments, and threaded comments.
 #[must_use]
 pub fn render_linear_issue<F>(
@@ -398,6 +451,7 @@ where
                 ignored_prefixes,
                 show_images,
                 cell,
+                image_base_dir: None,
             },
             &image_lookup,
         );
@@ -452,6 +506,7 @@ where
                     ignored_prefixes,
                     show_images,
                     cell,
+                    image_base_dir: None,
                 },
                 &image_lookup,
             );
@@ -564,6 +619,7 @@ where
                 ignored_prefixes,
                 show_images,
                 cell,
+                image_base_dir: None,
             },
             &image_lookup,
         );
@@ -623,6 +679,7 @@ where
                         ignored_prefixes,
                         show_images,
                         cell,
+                        image_base_dir: None,
                     },
                     &image_lookup,
                 );

@@ -23,8 +23,10 @@ use sukima_core::kitty::{
 };
 use sukima_core::markdown::ImageSlot;
 use sukima_core::model::{Tab, TabPayload};
-use sukima_core::render::{RenderContext, render_github_item, render_linear_issue};
-use sukima_core::target::Target;
+use sukima_core::render::{
+    RenderContext, render_github_item, render_linear_issue, render_markdown_doc,
+};
+use sukima_core::target::{Target, TargetKind};
 
 /// Run the viewer: static ANSI if stdout/stdin is not a TTY, interactive TUI otherwise.
 pub fn run_viewer(
@@ -58,6 +60,10 @@ fn run_static(target: Target, config: Config) -> Result<(), String> {
         }
         TabPayload::GitHub(item) => {
             let doc = render_github_item(&item, ctx, |_| ImageSlot::Failed);
+            println!("{}", doc.lines.join("\n"));
+        }
+        TabPayload::Markdown(md) => {
+            let doc = render_markdown_doc(&md, ctx, |_| ImageSlot::Failed);
             println!("{}", doc.lines.join("\n"));
         }
         TabPayload::Diff { rendered, .. } => println!("{rendered}"),
@@ -188,8 +194,16 @@ fn run_interactive(
             need_redraw = true;
         }
 
-        // Trigger silent background refresh at the configured interval.
-        if poll_interval.is_some_and(|iv| last_poll.elapsed() >= iv) {
+        // Trigger silent background refresh: fast 2s local file watch for Markdown files,
+        // configured `refresh_interval_secs` for remote GitHub/Linear targets.
+        let active_interval = poll_interval.map(|iv| {
+            if app.target.kind == TargetKind::MarkdownFile {
+                iv.min(Duration::from_secs(2))
+            } else {
+                iv
+            }
+        });
+        if active_interval.is_some_and(|iv| last_poll.elapsed() >= iv) {
             last_poll = Instant::now();
             app.set_now_unix(now_unix());
             pending_effects.extend(app.handle(AppEvent::PollTick));
@@ -341,7 +355,7 @@ fn dispatch_effects(
                     .and_then(|()| stdout.flush());
             }
             Effect::OpenBrowser(url) => {
-                let _ = open_in_browser(&url, app.config.browser);
+                let _ = open_in_browser(&url, &app.config);
             }
             Effect::SetMouse(on) => {
                 let seq = if on {
@@ -366,9 +380,55 @@ fn dispatch_effects(
                 last_frame.clear();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::CommentPosted { ok, message }));
             }
+            Effect::EditFile(path) => {
+                let (ok, message) = run_editor_file(&path, app.mouse_enabled, stdout);
+                last_frame.clear();
+                let _ = tx.send(RuntimeMsg::App(AppEvent::FileEdited { ok, message }));
+            }
         }
     }
     Ok(false)
+}
+
+fn run_editor_file(
+    path: &str,
+    mouse_enabled: bool,
+    stdout: &mut std::io::Stdout,
+) -> (bool, String) {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
+        .or_else(|| find_bin("nvim"))
+        .or_else(|| find_bin("vim"))
+        .or_else(|| find_bin("vi"));
+    let Some(editor) = editor else {
+        return (false, "No editor found ($EDITOR/nvim/vim)".to_owned());
+    };
+
+    let expanded = crate::provider::expand_tilde(path);
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = write!(
+        stdout,
+        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}\x1b[?25h\x1b[?1049l"
+    )
+    .and_then(|()| stdout.flush());
+
+    let status = Command::new(&editor).arg(&expanded).status();
+
+    let _ = crossterm::terminal::enable_raw_mode();
+    let mouse_seq = if mouse_enabled {
+        "\x1b[?1000h\x1b[?1006h"
+    } else {
+        ""
+    };
+    let _ = write!(stdout, "\x1b[?1049h\x1b[2J{mouse_seq}").and_then(|()| stdout.flush());
+
+    match status {
+        Ok(s) if s.success() => (true, "Reloaded file".to_owned()),
+        Ok(_) => (true, "Editor exited".to_owned()),
+        Err(e) => (false, format!("Editor failed: {e}")),
+    }
 }
 
 fn run_editor_comment(

@@ -9,7 +9,9 @@ use std::collections::{BTreeSet, HashSet};
 pub enum TargetKind {
     GitHubPr,
     GitHubIssue,
+    GitHubMarkdown,
     LinearIssue,
+    MarkdownFile,
     Unknown,
 }
 
@@ -26,8 +28,17 @@ pub enum CanonicalKey {
         repo: String,
         number: u64,
     },
+    GitHubMarkdown {
+        owner: String,
+        repo: String,
+        git_ref: String,
+        path: String,
+    },
     LinearIssue {
         identifier: String,
+    },
+    MarkdownFile {
+        path: String,
     },
     Raw(String),
 }
@@ -44,6 +55,12 @@ pub struct Target {
     pub number: Option<u64>,
     pub linear_id: String,
     pub linear_workspace: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub git_ref: String,
+    #[serde(default)]
+    pub line_hint: Option<usize>,
 }
 
 impl Target {
@@ -64,6 +81,9 @@ impl Target {
                 number: Some(number),
                 linear_id: String::new(),
                 linear_workspace: default_linear_ws.to_owned(),
+                file_path: String::new(),
+                git_ref: String::new(),
+                line_hint: None,
             };
         }
 
@@ -79,6 +99,28 @@ impl Target {
                 number: Some(number),
                 linear_id: String::new(),
                 linear_workspace: default_linear_ws.to_owned(),
+                file_path: String::new(),
+                git_ref: String::new(),
+                line_hint: None,
+            };
+        }
+
+        if let Some((owner, repo, git_ref, path, line_hint)) = parse_github_markdown_url(trimmed) {
+            let url = format!("https://github.com/{owner}/{repo}/blob/{git_ref}/{path}");
+            let fname = path.rsplit('/').next().unwrap_or(&path);
+            return Self {
+                raw: trimmed.to_owned(),
+                kind: TargetKind::GitHubMarkdown,
+                title: format!("{fname} · {owner}/{repo}"),
+                url,
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                number: None,
+                linear_id: String::new(),
+                linear_workspace: default_linear_ws.to_owned(),
+                file_path: path,
+                git_ref: git_ref.to_owned(),
+                line_hint,
             };
         }
 
@@ -94,6 +136,9 @@ impl Target {
                 number: None,
                 linear_id: up,
                 linear_workspace: ws.to_owned(),
+                file_path: String::new(),
+                git_ref: String::new(),
+                line_hint: None,
             };
         }
 
@@ -114,6 +159,32 @@ impl Target {
                 number: None,
                 linear_id: up,
                 linear_workspace: default_linear_ws.to_owned(),
+                file_path: String::new(),
+                git_ref: String::new(),
+                line_hint: None,
+            };
+        }
+
+        if let Some((file_path, line_hint)) = parse_markdown_file_target(trimmed) {
+            let fname = file_path.rsplit('/').next().unwrap_or(&file_path);
+            let url = if file_path.starts_with('/') {
+                format!("file://{file_path}")
+            } else {
+                String::new()
+            };
+            return Self {
+                raw: trimmed.to_owned(),
+                kind: TargetKind::MarkdownFile,
+                title: fname.to_owned(),
+                url,
+                owner: String::new(),
+                repo: String::new(),
+                number: None,
+                linear_id: String::new(),
+                linear_workspace: default_linear_ws.to_owned(),
+                file_path,
+                git_ref: String::new(),
+                line_hint,
             };
         }
 
@@ -131,6 +202,9 @@ impl Target {
             number: None,
             linear_id: String::new(),
             linear_workspace: default_linear_ws.to_owned(),
+            file_path: String::new(),
+            git_ref: String::new(),
+            line_hint: None,
         }
     }
 
@@ -148,8 +222,17 @@ impl Target {
                 repo: self.repo.to_ascii_lowercase(),
                 number,
             },
+            (TargetKind::GitHubMarkdown, _) => CanonicalKey::GitHubMarkdown {
+                owner: self.owner.to_ascii_lowercase(),
+                repo: self.repo.to_ascii_lowercase(),
+                git_ref: self.git_ref.clone(),
+                path: self.file_path.clone(),
+            },
             (TargetKind::LinearIssue, _) => CanonicalKey::LinearIssue {
                 identifier: self.linear_id.to_ascii_uppercase(),
+            },
+            (TargetKind::MarkdownFile, _) => CanonicalKey::MarkdownFile {
+                path: self.file_path.clone(),
             },
             _ => CanonicalKey::Raw(self.raw.clone()),
         }
@@ -169,7 +252,14 @@ impl Target {
                 repo,
                 number,
             } => format!("ghi:{owner}/{repo}#{number}"),
+            CanonicalKey::GitHubMarkdown {
+                owner,
+                repo,
+                git_ref,
+                path,
+            } => format!("ghmd:{owner}/{repo}@{git_ref}:{path}"),
             CanonicalKey::LinearIssue { identifier } => format!("lin:{identifier}"),
+            CanonicalKey::MarkdownFile { path } => format!("md:{path}"),
             CanonicalKey::Raw(r) => r,
         }
     }
@@ -247,9 +337,22 @@ impl Target {
             return None;
         }
 
-        // 1. Direct full URL or explicit Linear issue ID (`DEV-1234`, `dev-1234`).
+        // 1. Direct full URL, explicit Linear issue ID (`DEV-1234`), or Markdown file path.
         let direct = Self::parse(trimmed, &current.linear_workspace);
         if direct.is_supported() {
+            // When jumping to a relative `.md` path while viewing a local `.md` file,
+            // resolve it against the current file's parent directory.
+            if direct.kind == TargetKind::MarkdownFile
+                && current.kind == TargetKind::MarkdownFile
+                && !direct.file_path.starts_with('/')
+                && !direct.file_path.starts_with("~/")
+                && let Some(dir) = parent_dir_of(&current.file_path)
+            {
+                let resolved = normalize_join_path(dir, &direct.file_path);
+                let mut rebuilt = Self::parse(&resolved, &current.linear_workspace);
+                rebuilt.line_hint = direct.line_hint;
+                return Some(rebuilt);
+            }
             return Some(direct);
         }
 
@@ -288,7 +391,7 @@ impl Target {
                     }
                 }
             }
-            TargetKind::Unknown => {}
+            TargetKind::Unknown | TargetKind::GitHubMarkdown | TargetKind::MarkdownFile => {}
         }
 
         // 4. Explicit `PR#42` / `issue#42` / `!42` using the working directory's GitHub repo
@@ -619,6 +722,18 @@ pub struct ExtractedLink {
 /// GitHub PRs, GitHub Issues, Linear URLs, and bare Linear IDs.
 #[must_use]
 pub fn extract_targets(text: &str, ignored_prefixes: &BTreeSet<String>) -> Vec<ExtractedLink> {
+    extract_targets_with_cwd(text, ignored_prefixes, None)
+}
+
+/// Extract GitHub PRs, GitHub Issues, GitHub Markdown blobs, Linear issues, and
+/// Markdown file paths/links (newest-first, deduplicated). When `cwd` is provided,
+/// relative `.md` paths found on screen are resolved against `cwd`.
+#[must_use]
+pub fn extract_targets_with_cwd(
+    text: &str,
+    ignored_prefixes: &BTreeSet<String>,
+    cwd: Option<&str>,
+) -> Vec<ExtractedLink> {
     let mut items = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut seen_linear: HashSet<String> = HashSet::new();
@@ -668,6 +783,27 @@ pub fn extract_targets(text: &str, ignored_prefixes: &BTreeSet<String>) -> Vec<E
                         kind: TargetKind::GitHubIssue,
                     },
                 );
+            } else if let Some((owner, repo, git_ref, path, _line_hint)) =
+                parse_github_markdown_url(url)
+            {
+                let canon = format!("https://github.com/{owner}/{repo}/blob/{git_ref}/{path}");
+                let fname = path.rsplit('/').next().unwrap_or(&path);
+                let key = format!(
+                    "ghmd:{}/{}@{git_ref}:{path}",
+                    owner.to_ascii_lowercase(),
+                    repo.to_ascii_lowercase()
+                );
+                add(
+                    key,
+                    ExtractedLink {
+                        id: canon.clone(),
+                        title: format!("{fname} · {owner}/{repo}"),
+                        subtitle: path,
+                        icon: "document".to_owned(),
+                        detail: "GitHub MD".to_owned(),
+                        kind: TargetKind::GitHubMarkdown,
+                    },
+                );
             } else if let Some((_ws, lid)) = parse_linear_url(url) {
                 let up = lid.to_ascii_uppercase();
                 seen_linear.insert(up.clone());
@@ -685,7 +821,37 @@ pub fn extract_targets(text: &str, ignored_prefixes: &BTreeSet<String>) -> Vec<E
             }
         }
 
-        // 2. Scan bare Linear IDs (e.g. `DEV-123`) not already captured as a Linear URL.
+        // 2. Scan `file://.../*.md` URLs and `.md` file paths when `cwd` is supplied
+        //    (or absolute / `file://` `.md` links even without `cwd`).
+        for raw_md in scan_markdown_file_tokens(line) {
+            if let Some((path, line_hint)) = parse_markdown_file_target(raw_md) {
+                let resolved = if path.starts_with('/') || path.starts_with("~/") {
+                    path
+                } else if let Some(base) = cwd.filter(|c| !c.is_empty()) {
+                    normalize_join_path(base, &path)
+                } else {
+                    continue;
+                };
+                let fname = resolved.rsplit('/').next().unwrap_or(&resolved);
+                let id = match line_hint {
+                    Some(ln) => format!("{resolved}#L{ln}"),
+                    None => resolved.clone(),
+                };
+                add(
+                    format!("md:{resolved}"),
+                    ExtractedLink {
+                        id,
+                        title: fname.to_owned(),
+                        subtitle: resolved,
+                        icon: "document".to_owned(),
+                        detail: "Markdown".to_owned(),
+                        kind: TargetKind::MarkdownFile,
+                    },
+                );
+            }
+        }
+
+        // 3. Scan bare Linear IDs (e.g. `DEV-123`) not already captured as a Linear URL.
         for (prefix, num) in scan_bare_linear_ids(line) {
             if ignored_prefixes.contains(prefix) {
                 continue;
@@ -708,6 +874,198 @@ pub fn extract_targets(text: &str, ignored_prefixes: &BTreeSet<String>) -> Vec<E
     }
 
     items
+}
+
+/// Return the parent directory of a slash-separated path (pure, no OS IO).
+#[must_use]
+pub fn parent_dir_of(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    let (parent, _) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() {
+        Some("/")
+    } else {
+        Some(parent)
+    }
+}
+
+/// Join `base` directory and `rel` path purely, collapsing `.` and `..` segments.
+#[must_use]
+pub fn normalize_join_path(base: &str, rel: &str) -> String {
+    let raw = if rel.starts_with('/') || base.is_empty() {
+        rel.to_owned()
+    } else {
+        format!("{}/{}", base.trim_end_matches('/'), rel)
+    };
+    let abs = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last()
+                && last != ".."
+            {
+                parts.pop();
+                continue;
+            }
+            if !abs {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    if abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn is_markdown_ext(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    low.ends_with(".md") || low.ends_with(".markdown")
+}
+
+fn parse_line_fragment(frag: &str) -> Option<usize> {
+    let s = frag.trim_start_matches('#');
+    let rest = s
+        .strip_prefix('L')
+        .or_else(|| s.strip_prefix('l'))
+        .unwrap_or(s);
+    let num_part = rest.split('-').next().unwrap_or("");
+    parse_positive_number(num_part).and_then(|n| usize::try_from(n).ok())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse `https://github.com/<owner>/<repo>/blob/<ref>/<path>.md[#L10]`.
+fn parse_github_markdown_url(url: &str) -> Option<(&str, &str, &str, String, Option<usize>)> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let (no_frag, frag) = match rest.split_once('#') {
+        Some((l, r)) => (l, Some(r)),
+        None => (rest, None),
+    };
+    let no_query = no_frag.split_once('?').map_or(no_frag, |(l, _)| l);
+    let mut parts = no_query.splitn(5, '/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let blob = parts.next()?;
+    let git_ref = parts.next()?;
+    let path_raw = parts.next()?;
+    if blob != "blob"
+        || !is_valid_github_segment(owner)
+        || !is_valid_github_segment(repo)
+        || git_ref.is_empty()
+        || path_raw.is_empty()
+    {
+        return None;
+    }
+    let decoded_path = percent_decode(path_raw);
+    if !is_markdown_ext(&decoded_path) {
+        return None;
+    }
+    let line_hint = frag.and_then(parse_line_fragment);
+    Some((owner, repo, git_ref, decoded_path, line_hint))
+}
+
+/// Parse a local `.md` / `.markdown` file path or `file:///.../*.md` URL (with optional `#L10` or `:10`).
+fn parse_markdown_file_target(raw: &str) -> Option<(String, Option<usize>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_file) = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))
+    {
+        let (no_frag, frag) = match after_file.split_once('#') {
+            Some((l, r)) => (l, Some(r)),
+            None => (after_file, None),
+        };
+        let no_query = no_frag.split_once('?').map_or(no_frag, |(l, _)| l);
+        // Strip optional `localhost` or hostname before the leading `/`.
+        let path_part = if no_query.starts_with('/') {
+            no_query
+        } else {
+            let slash = no_query.find('/')?;
+            &no_query[slash..]
+        };
+        let decoded = percent_decode(path_part);
+        if !is_markdown_ext(&decoded) {
+            return None;
+        }
+        return Some((decoded, frag.and_then(parse_line_fragment)));
+    }
+
+    // Do not hijack arbitrary URL schemes (`https://example.com/a.md`, `ssh://...`, etc.).
+    if trimmed.contains("://") {
+        return None;
+    }
+
+    let (base, line_hint) = if let Some((l, r)) = trimmed.split_once('#') {
+        (l, parse_line_fragment(r))
+    } else if let Some((l, r)) = trimmed.rsplit_once(':')
+        && let Some(ln) = parse_positive_number(r).and_then(|n| usize::try_from(n).ok())
+    {
+        (l, Some(ln))
+    } else {
+        (trimmed, None)
+    };
+
+    if base.is_empty() || base.contains(char::is_whitespace) || !is_markdown_ext(base) {
+        return None;
+    }
+    Some((base.to_owned(), line_hint))
+}
+
+fn scan_markdown_file_tokens(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for raw in line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '`' | ',' | ';'
+            )
+    }) {
+        let tok = raw.trim_end_matches(['.', ':', '!', '?']);
+        if tok.is_empty() || tok.starts_with("http://") || tok.starts_with("https://") {
+            continue;
+        }
+        if tok.contains(".md") || tok.contains(".markdown") || tok.contains(".MD") {
+            out.push(tok);
+        }
+    }
+    out
 }
 
 /// Extract bare Linear IDs embedded inside a git branch name (e.g. `feat/dev-123-fix`).
@@ -1342,6 +1700,69 @@ Latest: https://github.com/acme/repo/issues/99
                 .unwrap()
                 .canonical_id(),
             "ghi:acme/api#42"
+        );
+    }
+
+    #[test]
+    fn parses_local_and_github_markdown_targets_and_extracts_with_cwd() {
+        // GitHub blob .md URL with line fragment
+        let ghmd = Target::parse(
+            "https://github.com/acme/api/blob/main/docs/ARCHITECTURE.md#L42-L60",
+            "",
+        );
+        assert_eq!(ghmd.kind, TargetKind::GitHubMarkdown);
+        assert_eq!(ghmd.owner, "acme");
+        assert_eq!(ghmd.repo, "api");
+        assert_eq!(ghmd.git_ref, "main");
+        assert_eq!(ghmd.file_path, "docs/ARCHITECTURE.md");
+        assert_eq!(ghmd.line_hint, Some(42));
+        assert_eq!(
+            ghmd.canonical_id(),
+            "ghmd:acme/api@main:docs/ARCHITECTURE.md"
+        );
+
+        // Local file:// URL with percent-encoded space and line fragment
+        let fmd = Target::parse("file:///tmp/my%20docs/plan.md#L15", "");
+        assert_eq!(fmd.kind, TargetKind::MarkdownFile);
+        assert_eq!(fmd.file_path, "/tmp/my docs/plan.md");
+        assert_eq!(fmd.line_hint, Some(15));
+        assert_eq!(fmd.title, "plan.md");
+
+        // Local relative path with :line syntax
+        let rmd = Target::parse("docs/guide.md:20", "");
+        assert_eq!(rmd.kind, TargetKind::MarkdownFile);
+        assert_eq!(rmd.file_path, "docs/guide.md");
+        assert_eq!(rmd.line_hint, Some(20));
+
+        // Arbitrary https .md (non-GitHub) stays Unknown
+        let ext = Target::parse("https://example.com/notes.md", "");
+        assert_eq!(ext.kind, TargetKind::Unknown);
+
+        // Relative jump from one local .md to another resolves against parent dir
+        let jumped = Target::resolve_jump("../README.md#L5", &fmd).unwrap();
+        assert_eq!(jumped.kind, TargetKind::MarkdownFile);
+        assert_eq!(jumped.file_path, "/tmp/README.md");
+        assert_eq!(jumped.line_hint, Some(5));
+
+        // Screen extraction with cwd picks GitHub .md, file:// .md, and relative .md
+        let screen = "\
+Check https://github.com/acme/api/blob/main/README.md
+See file:///tmp/notes.md#L3
+Updated docs/ARCHITECTURE.md cleanly.
+";
+        let links = extract_targets_with_cwd(
+            screen,
+            &Config::default().ignored_prefixes(),
+            Some("/work/repo"),
+        );
+        let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "/work/repo/docs/ARCHITECTURE.md",
+                "/tmp/notes.md#L3",
+                "https://github.com/acme/api/blob/main/README.md",
+            ]
         );
     }
 }

@@ -13,7 +13,10 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use sukima_core::config::{Config, MuxMode};
-use sukima_core::target::{Target, extract_targets, is_repo_relative_github_shorthand};
+use sukima_core::target::{
+    Target, TargetKind, extract_targets_with_cwd, is_repo_relative_github_shorthand,
+    normalize_join_path,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,18 +53,21 @@ enum Commands {
     },
     /// Open target URL in browser, focusing an existing Chrome tab on macOS when possible.
     Browser { target: String },
-    /// Extract GitHub PR/Issue and Linear links/IDs from stdin or a file.
+    /// Extract GitHub PR/Issue, Linear, and Markdown links/paths from stdin or a file.
     Extract {
         #[arg(long, value_enum, default_value = "json")]
         format: ExtractFormat,
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Optional working directory (or `file://host/path` from OSC 7) to resolve relative `.md` paths.
+        #[arg(long)]
+        cwd: Option<String>,
     },
-    /// Print or install thin integration snippets for Rex, Hammerspoon, or tmux.
+    /// Print or install thin integrations (rex, macos-opener, hammerspoon, tmux).
     Setup {
-        #[arg(value_parser = ["rex", "hammerspoon", "tmux"])]
+        #[arg(value_parser = ["rex", "macos-opener", "hammerspoon", "tmux"])]
         integration: String,
-        /// Write snippet into ~/.config/sukima/ instead of printing to stdout.
+        /// Write/install integration (e.g. ~/.config/sukima/ or ~/Applications/SukimaOpener.app).
         #[arg(long)]
         write: bool,
     },
@@ -125,7 +131,24 @@ fn resolve_cli_target(
         None
     };
     let cwd_ref = cwd_repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()));
-    let target = Target::parse_cli(raw, default_linear_ws, cwd_ref);
+    let mut target = Target::parse_cli(raw, default_linear_ws, cwd_ref);
+    if target.kind == TargetKind::MarkdownFile {
+        let expanded = provider::expand_tilde(&target.file_path);
+        let resolved = if expanded.starts_with('/') {
+            expanded
+        } else if let Ok(cwd) = std::env::current_dir() {
+            normalize_join_path(&cwd.to_string_lossy(), &expanded)
+        } else {
+            expanded
+        };
+        target.file_path = resolved.clone();
+        target.url = format!("file://{resolved}");
+        if let Some(fname) = resolved.rsplit('/').next()
+            && !fname.is_empty()
+        {
+            target.title = fname.to_owned();
+        }
+    }
     if !target.is_supported() && needs_repo && cwd_repo.is_none() {
         return Err(format!(
             "Cannot resolve \"{raw}\": current directory is not inside a GitHub git repository (pass owner/repo!123 or a full URL)"
@@ -141,7 +164,7 @@ fn run() -> Result<(), String> {
     match cli.command {
         Some(Commands::Doctor) => doctor::run_doctor(&cfg_path),
         Some(Commands::Setup { integration, write }) => setup::run_setup(&integration, write),
-        Some(Commands::Extract { format, file }) => {
+        Some(Commands::Extract { format, file, cwd }) => {
             let cfg = load_config(&cfg_path)?;
             let text = if let Some(path) = file {
                 std::fs::read_to_string(&path)
@@ -153,7 +176,8 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("failed to read stdin: {e}"))?;
                 buf
             };
-            let links = extract_targets(&text, &cfg.ignored_prefixes());
+            let clean_cwd = cwd.as_deref().and_then(parse_cwd_hint);
+            let links = extract_targets_with_cwd(&text, &cfg.ignored_prefixes(), clean_cwd);
             match format {
                 ExtractFormat::Json => {
                     let out = serde_json::to_string(&links).map_err(|e| e.to_string())?;
@@ -184,7 +208,7 @@ fn run() -> Result<(), String> {
             } else {
                 target
             };
-            let msg = browser::open_in_browser(&url, cfg.browser)?;
+            let msg = browser::open_in_browser(&url, &cfg)?;
             println!("{msg}");
             Ok(())
         }
@@ -197,7 +221,12 @@ fn run() -> Result<(), String> {
         }) => {
             let cfg = load_config(&cfg_path)?;
             let (parsed, _) = resolve_cli_target(&target, &cfg.default_linear_workspace, false)?;
-            let dispatch_target = if parsed.is_supported() && !parsed.url.is_empty() {
+            let dispatch_target = if parsed.kind == TargetKind::MarkdownFile {
+                match parsed.line_hint {
+                    Some(ln) => format!("{}#L{ln}", parsed.file_path),
+                    None => parsed.file_path,
+                }
+            } else if parsed.is_supported() && !parsed.url.is_empty() {
                 parsed.url
             } else {
                 target
@@ -223,6 +252,21 @@ fn run() -> Result<(), String> {
             tui::run_viewer(target, cfg, cwd_repo)
         }
     }
+}
+
+fn parse_cwd_hint(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after) = trimmed.strip_prefix("file://") {
+        if after.starts_with('/') {
+            return Some(after);
+        }
+        let slash = after.find('/')?;
+        return Some(&after[slash..]);
+    }
+    Some(trimmed)
 }
 
 fn main() -> ExitCode {
