@@ -13,7 +13,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use sukima_core::config::{Config, MuxMode};
-use sukima_core::target::{Target, extract_targets};
+use sukima_core::target::{Target, extract_targets, is_repo_relative_github_shorthand};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -111,6 +111,29 @@ fn load_config(path: &PathBuf) -> Result<Config, String> {
     Config::from_toml(&raw)
 }
 
+fn resolve_cli_target(
+    raw: &str,
+    default_linear_ws: &str,
+    preload_cwd_repo: bool,
+) -> Result<(Target, Option<(String, String)>), String> {
+    let needs_repo = is_repo_relative_github_shorthand(raw);
+    let cwd_repo = if needs_repo {
+        provider::infer_cwd_github_repo(true)
+    } else if preload_cwd_repo {
+        provider::infer_cwd_github_repo(false)
+    } else {
+        None
+    };
+    let cwd_ref = cwd_repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()));
+    let target = Target::parse_cli(raw, default_linear_ws, cwd_ref);
+    if !target.is_supported() && needs_repo && cwd_repo.is_none() {
+        return Err(format!(
+            "Cannot resolve \"{raw}\": current directory is not inside a GitHub git repository (pass owner/repo!123 or a full URL)"
+        ));
+    }
+    Ok((target, cwd_repo))
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(default_config_path);
@@ -146,7 +169,7 @@ fn run() -> Result<(), String> {
         }
         Some(Commands::Browser { target }) => {
             let cfg = load_config(&cfg_path)?;
-            let parsed = Target::parse(&target, &cfg.default_linear_workspace);
+            let (parsed, _) = resolve_cli_target(&target, &cfg.default_linear_workspace, false)?;
             let url = if !parsed.url.is_empty() {
                 parsed.url
             } else if parsed.kind == sukima_core::target::TargetKind::LinearIssue {
@@ -173,8 +196,14 @@ fn run() -> Result<(), String> {
             block,
         }) => {
             let cfg = load_config(&cfg_path)?;
+            let (parsed, _) = resolve_cli_target(&target, &cfg.default_linear_workspace, false)?;
+            let dispatch_target = if parsed.is_supported() && !parsed.url.is_empty() {
+                parsed.url
+            } else {
+                target
+            };
             mux::open_in_pane(
-                &target,
+                &dispatch_target,
                 &cfg,
                 mux.map(Into::into),
                 server.as_deref(),
@@ -185,13 +214,13 @@ fn run() -> Result<(), String> {
         None => {
             let Some(raw) = cli.target else {
                 return Err(
-                    "usage: sukima <github-pr-url | github-issue-url | linear-url | LINEAR-ID>\n       sukima --help"
+                    "usage: sukima <github-pr-url | PR#123 | github-issue-url | linear-url | LINEAR-ID>\n       sukima --help"
                         .to_owned(),
                 );
             };
             let cfg = load_config(&cfg_path)?;
-            let target = Target::parse(&raw, &cfg.default_linear_workspace);
-            tui::run_viewer(target, cfg)
+            let (target, cwd_repo) = resolve_cli_target(&raw, &cfg.default_linear_workspace, true)?;
+            tui::run_viewer(target, cfg, cwd_repo)
         }
     }
 }

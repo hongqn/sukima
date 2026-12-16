@@ -17,11 +17,82 @@ use sukima_core::model::{
     parse_linear_graphql_json,
 };
 use sukima_core::secret::AuthToken;
-use sukima_core::target::{Target, TargetKind, should_attach_linear_token};
+use sukima_core::target::{
+    Target, TargetKind, parse_github_remote_url, should_attach_linear_token,
+};
 
 const LINEAR_GRAPHQL_ENDPOINT: &str = "https://api.linear.app/graphql";
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DECODED_DIM: u32 = 1600;
+
+/// Infer GitHub `(owner, repo)` from the current working directory's git remotes.
+///
+/// Checks `origin`, `upstream`, and all configured remotes locally first (~3ms, no network).
+/// When `allow_gh_fallback` is true and the directory is a git repo whose remotes use a
+/// custom SSH host alias, falls back to `gh repo view --json nameWithOwner`.
+#[must_use]
+pub fn infer_cwd_github_repo(allow_gh_fallback: bool) -> Option<(String, String)> {
+    let git = find_bin("git")?;
+
+    for remote in ["origin", "upstream"] {
+        if let Ok(out) = Command::new(&git)
+            .args(["remote", "get-url", remote])
+            .stdin(Stdio::null())
+            .output()
+            && out.status.success()
+            && let Some(repo) = parse_github_remote_url(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Some(repo);
+        }
+    }
+
+    if let Ok(out) = Command::new(&git)
+        .args(["remote", "-v"])
+        .stdin(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(url) = line.split_whitespace().nth(1)
+                && let Some(repo) = parse_github_remote_url(url)
+            {
+                return Some(repo);
+            }
+        }
+    }
+
+    if !allow_gh_fallback {
+        return None;
+    }
+
+    let in_git = Command::new(&git)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !in_git {
+        return None;
+    }
+
+    let gh = find_bin("gh")?;
+    let out = Command::new(gh)
+        .args(["repo", "view", "--json", "nameWithOwner"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let nwo = val.get("nameWithOwner")?.as_str()?;
+    let (owner, repo) = nwo.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some((owner.to_owned(), repo.to_owned()))
+}
 
 /// Resolve a Linear `AuthToken` from `LINEAR_API_KEY` env var first, falling back to
 /// `@schpet/linear-cli` `linear auth token` when available.

@@ -27,11 +27,15 @@ use sukima_core::render::{RenderContext, render_github_item, render_linear_issue
 use sukima_core::target::Target;
 
 /// Run the viewer: static ANSI if stdout/stdin is not a TTY, interactive TUI otherwise.
-pub fn run_viewer(target: Target, config: Config) -> Result<(), String> {
+pub fn run_viewer(
+    target: Target,
+    config: Config,
+    cwd_github_repo: Option<(String, String)>,
+) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return run_static(target, config);
     }
-    run_interactive(target, config)
+    run_interactive(target, config, cwd_github_repo)
 }
 
 fn run_static(target: Target, config: Config) -> Result<(), String> {
@@ -99,11 +103,16 @@ enum RuntimeMsg {
     InputClosed,
 }
 
-fn run_interactive(target: Target, config: Config) -> Result<(), String> {
+fn run_interactive(
+    target: Target,
+    config: Config,
+    cwd_github_repo: Option<(String, String)>,
+) -> Result<(), String> {
     let (cols, rows, cell) = terminal_geometry();
     let prior_history = load_persisted_history();
     let (mut app, init_effects) =
         AppState::new(target, config, prior_history, cols, rows, cell, now_unix());
+    app.set_cwd_github_repo(cwd_github_repo);
 
     crossterm::terminal::enable_raw_mode().map_err(|e| format!("raw mode failed: {e}"))?;
     let _guard = TerminalGuard;

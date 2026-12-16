@@ -127,6 +127,7 @@ pub struct AppState {
 
     pub goto_mode: bool,
     pub goto_input: String,
+    cwd_github_repo: Option<(String, String)>,
 
     pub overlay: Option<Overlay>,
     pub status_msg: String,
@@ -196,6 +197,7 @@ impl AppState {
             search_match_pos: None,
             goto_mode: false,
             goto_input: String::new(),
+            cwd_github_repo: None,
             overlay: None,
             status_msg: String::new(),
             history,
@@ -219,6 +221,12 @@ impl AppState {
     /// Advance the logical clock used for relative timestamps.
     pub fn set_now_unix(&mut self, now_unix: i64) {
         self.now_unix = now_unix;
+    }
+
+    /// Record the inferred GitHub `(owner, repo)` for the working directory so explicit
+    /// `PR#123` / `issue#123` jumps work even while viewing a Linear issue.
+    pub fn set_cwd_github_repo(&mut self, repo: Option<(String, String)>) {
+        self.cwd_github_repo = repo;
     }
 
     /// Process a single event and emit all side effects to run in the shell.
@@ -654,7 +662,12 @@ impl AppState {
                     if trimmed.is_empty() {
                         return Vec::new();
                     }
-                    let Some(next) = Target::resolve_jump(trimmed, &self.target) else {
+                    let cwd_ref = self
+                        .cwd_github_repo
+                        .as_ref()
+                        .map(|(o, r)| (o.as_str(), r.as_str()));
+                    let Some(next) = Target::resolve_jump_with_repo(trimmed, &self.target, cwd_ref)
+                    else {
                         self.status_msg = "Invalid target (try DEV-123, #42, or URL)".to_owned();
                         return Vec::new();
                     };

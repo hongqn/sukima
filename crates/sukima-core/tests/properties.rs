@@ -11,7 +11,9 @@ use sukima_core::model::LinearComment;
 use sukima_core::pane::{BlockInfo, WindowView, plan_open};
 use sukima_core::render::order_threaded_comments;
 use sukima_core::secret::AuthToken;
-use sukima_core::target::{Target, extract_targets, should_attach_linear_token};
+use sukima_core::target::{
+    Target, extract_targets, parse_github_remote_url, should_attach_linear_token,
+};
 
 proptest! {
     /// Oracle cross-check: whenever `should_attach_linear_token` returns true,
@@ -247,5 +249,23 @@ proptest! {
         if let Some(t) = Target::resolve_jump(&raw, &cur_pr) {
             prop_assert!(t.is_supported());
         }
+    }
+
+    /// `parse_github_remote_url` round-trips valid SSH/HTTPS GitHub remotes and rejects lookalikes.
+    #[test]
+    fn github_remote_parser_roundtrips_and_rejects_lookalikes(
+        owner in "[a-zA-Z0-9][a-zA-Z0-9_-]{0,12}",
+        repo in "[a-zA-Z0-9][a-zA-Z0-9_-]{0,12}",
+    ) {
+        let ssh = format!("git@github.com:{owner}/{repo}.git");
+        let https = format!("https://github.com/{owner}/{repo}.git");
+        let ssh_url = format!("ssh://git@github.com/{owner}/{repo}.git");
+        prop_assert_eq!(parse_github_remote_url(&ssh), Some((owner.clone(), repo.clone())));
+        prop_assert_eq!(parse_github_remote_url(&https), Some((owner.clone(), repo.clone())));
+        prop_assert_eq!(parse_github_remote_url(&ssh_url), Some((owner.clone(), repo.clone())));
+        prop_assert_eq!(
+            parse_github_remote_url(&format!("https://evilgithub.com/{owner}/{repo}.git")),
+            None
+        );
     }
 }

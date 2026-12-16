@@ -54,12 +54,15 @@ cargo xtask install
 ## Quick Start
 
 ```bash
-# View a GitHub PR, GitHub Issue, Linear URL, or bare Linear ID
+# View a GitHub PR, GitHub Issue, Linear URL, bare Linear ID, or repo-relative shorthand
 sukima https://github.com/owner/repo/pull/42
+sukima PR#42                                  # infers owner/repo from current git repo
+sukima issue#12                               # also supports #42, pr/42, !42, owner/repo!42
 sukima https://linear.app/acme/issue/DEV-123
 sukima DEV-123
 
 # Open in a reusable right-hand split pane (auto-detects Rex or tmux)
+sukima open PR#42
 sukima open https://github.com/owner/repo/pull/42
 
 # Extract GitHub/Linear links from stdin (for Rex, tmux, fzf)

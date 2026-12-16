@@ -193,13 +193,55 @@ impl Target {
         Some(prefix)
     }
 
+    /// Parse a CLI argument, extending `Target::parse` with cross-repo GitHub
+    /// shorthands (`owner/repo!42`, `owner/repo#42`, `owner/repo/pull/42`) and
+    /// repo-relative shorthands (`PR#42`, `pr/42`, `!42`, `#42`, `42`, `issue#42`)
+    /// resolved against an optional inferred `(owner, repo)` from the current git directory.
+    #[must_use]
+    pub fn parse_cli(
+        raw: &str,
+        default_linear_ws: &str,
+        cwd_github_repo: Option<(&str, &str)>,
+    ) -> Self {
+        let direct = Self::parse(raw, default_linear_ws);
+        if direct.is_supported() {
+            return direct;
+        }
+        let trimmed = strip_browser_marker(raw.trim());
+        if let Some(cross) = parse_cross_repo_shorthand(trimmed, default_linear_ws) {
+            return cross;
+        }
+        if let Some((owner, repo)) = cwd_github_repo
+            && let Some((kind_seg, num)) =
+                parse_same_repo_github_shorthand(trimmed, TargetKind::GitHubPr)
+        {
+            let url = format!("https://github.com/{owner}/{repo}/{kind_seg}/{num}");
+            let parsed = Self::parse(&url, default_linear_ws);
+            if parsed.is_supported() {
+                return parsed;
+            }
+        }
+        direct
+    }
+
+    /// Resolve a user-typed jump query relative to `current` target.
+    #[must_use]
+    pub fn resolve_jump(input: &str, current: &Self) -> Option<Self> {
+        Self::resolve_jump_with_repo(input, current, None)
+    }
+
     /// Resolve a user-typed jump query (full URL, `DEV-1234`, bare number `1234`
-    /// inheriting the current Linear team or GitHub repo, `#42`, `pr#42`, `issue#42`,
-    /// `owner/repo#42`, `owner/repo!42`) relative to the `current` target.
+    /// inheriting the current Linear team or GitHub repo, `#42`, `PR#42`, `issue#42`,
+    /// `owner/repo#42`, `owner/repo!42`) relative to `current` and an optional
+    /// working-directory GitHub `(owner, repo)`.
     ///
     /// Returns `None` if the input cannot be resolved into a supported target.
     #[must_use]
-    pub fn resolve_jump(input: &str, current: &Self) -> Option<Self> {
+    pub fn resolve_jump_with_repo(
+        input: &str,
+        current: &Self,
+        cwd_github_repo: Option<(&str, &str)>,
+    ) -> Option<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return None;
@@ -246,10 +288,93 @@ impl Target {
                     }
                 }
             }
-            _ => {}
+            TargetKind::Unknown => {}
+        }
+
+        // 4. Explicit `PR#42` / `issue#42` / `!42` using the working directory's GitHub repo
+        //    (e.g. jumping from a Linear issue to a PR in the current repo).
+        if let Some((owner, repo)) = cwd_github_repo
+            && let Some((kind_seg, num)) = parse_explicit_github_shorthand(trimmed)
+        {
+            let url = format!("https://github.com/{owner}/{repo}/{kind_seg}/{num}");
+            let parsed = Self::parse(&url, &current.linear_workspace);
+            if parsed.is_supported() {
+                return Some(parsed);
+            }
         }
 
         None
+    }
+}
+
+/// Returns `true` when `raw` looks like a repo-relative GitHub PR/Issue shorthand
+/// (e.g. `PR#123`, `pr/123`, `!123`, `#123`, `123`, `issue#123`) that needs a git repo context.
+#[must_use]
+pub fn is_repo_relative_github_shorthand(raw: &str) -> bool {
+    let trimmed = strip_browser_marker(raw.trim());
+    parse_same_repo_github_shorthand(trimmed, TargetKind::GitHubPr).is_some()
+}
+
+/// Parse a GitHub git remote URL (SSH, HTTPS, or git protocol) into `(owner, repo)`.
+///
+/// Accepts:
+/// - `git@github.com:owner/repo.git`
+/// - `ssh://git@github.com/owner/repo.git` (with optional `:port`)
+/// - `https://github.com/owner/repo.git` (with optional `user@` / `:port`)
+/// - `git://github.com/owner/repo.git`
+#[must_use]
+pub fn parse_github_remote_url(remote: &str) -> Option<(String, String)> {
+    let trimmed = remote.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let path = if let Some(scheme_pos) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_pos];
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git"
+        ) {
+            return None;
+        }
+        let rest = &trimmed[scheme_pos + 3..];
+        let (authority, path_part) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let host = strip_valid_port(host_port)?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path_part
+    } else if let Some((left, right)) = trimmed.split_once(':') {
+        let host = left.rsplit_once('@').map_or(left, |(_, h)| h);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        right
+    } else {
+        return None;
+    };
+
+    let clean = path.trim_start_matches('/').trim_end_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    let (owner, repo) = clean.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if !is_valid_github_segment(owner) || !is_valid_github_segment(repo) {
+        return None;
+    }
+    Some((owner.to_owned(), repo.to_owned()))
+}
+
+fn strip_valid_port(host_port: &str) -> Option<&str> {
+    if let Some((host, port)) = host_port.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(host_port)
     }
 }
 
@@ -263,6 +388,8 @@ fn parse_positive_number(s: &str) -> Option<u64> {
 
 fn is_valid_github_segment(s: &str) -> bool {
     !s.is_empty()
+        && s != "."
+        && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
@@ -309,10 +436,7 @@ fn parse_cross_repo_shorthand(s: &str, default_linear_ws: &str) -> Option<Target
     parsed.is_supported().then_some(parsed)
 }
 
-fn parse_same_repo_github_shorthand(
-    s: &str,
-    current_kind: TargetKind,
-) -> Option<(&'static str, u64)> {
+fn parse_explicit_github_shorthand(s: &str) -> Option<(&'static str, u64)> {
     let low = s.to_ascii_lowercase();
 
     // Explicit PR prefixes: `!42`, `pr 42`, `pr #42`, `pr#42`, `pr/42`, `pull/42`
@@ -345,7 +469,19 @@ fn parse_same_repo_github_shorthand(
         return Some(("issues", num));
     }
 
+    None
+}
+
+fn parse_same_repo_github_shorthand(
+    s: &str,
+    current_kind: TargetKind,
+) -> Option<(&'static str, u64)> {
+    if let Some(explicit) = parse_explicit_github_shorthand(s) {
+        return Some(explicit);
+    }
+
     // Bare number or `#42` inherits current kind (PR -> PR, Issue -> Issue)
+    let low = s.to_ascii_lowercase();
     let digits = low.strip_prefix('#').unwrap_or(&low);
     let num = parse_positive_number(digits)?;
     let kind_seg = if current_kind == TargetKind::GitHubPr {
@@ -1096,5 +1232,116 @@ Latest: https://github.com/acme/repo/issues/99
             None
         );
         assert_eq!(Target::resolve_jump("bad/owner/repo#5", &cur_issue), None);
+    }
+
+    #[test]
+    fn parses_github_remote_urls_and_cli_pr_shorthands() {
+        assert_eq!(
+            parse_github_remote_url("git@github.com:hongqn/sukima.git"),
+            Some(("hongqn".into(), "sukima".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("git@github.com:hongqn/sukima"),
+            Some(("hongqn".into(), "sukima".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("ssh://git@github.com/acme/api.git"),
+            Some(("acme".into(), "api".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("ssh://git@github.com:22/acme/api.git"),
+            Some(("acme".into(), "api".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/acme/api.git"),
+            Some(("acme".into(), "api".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("https://token@github.com/acme/api/"),
+            Some(("acme".into(), "api".into()))
+        );
+        assert_eq!(
+            parse_github_remote_url("git://github.com/acme/api.git"),
+            Some(("acme".into(), "api".into()))
+        );
+
+        // Reject non-GitHub hosts, bad ports, traversal, extra path segments
+        assert_eq!(parse_github_remote_url("git@gitlab.com:acme/api.git"), None);
+        assert_eq!(
+            parse_github_remote_url("https://evilgithub.com/acme/api.git"),
+            None
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com.evil.com/acme/api.git"),
+            None
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com:bad/acme/api.git"),
+            None
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/acme/api/extra"),
+            None
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/../api.git"),
+            None
+        );
+        assert_eq!(
+            parse_github_remote_url("ftp://github.com/acme/api.git"),
+            None
+        );
+
+        // CLI shorthand resolution with inferred cwd repo
+        let cwd = Some(("acme", "api"));
+        for input in [
+            "PR#123", "pr#123", "pr/123", "pull/123", "!123", "#123", "123",
+        ] {
+            assert!(is_repo_relative_github_shorthand(input));
+            let t = Target::parse_cli(input, "ws", cwd);
+            assert_eq!(t.kind, TargetKind::GitHubPr);
+            assert_eq!(t.url, "https://github.com/acme/api/pull/123");
+            assert_eq!(t.canonical_id(), "pr:acme/api#123");
+        }
+        for input in ["issue#77", "ISSUE#77", "i#77", "issues/77"] {
+            assert!(is_repo_relative_github_shorthand(input));
+            let t = Target::parse_cli(input, "ws", cwd);
+            assert_eq!(t.kind, TargetKind::GitHubIssue);
+            assert_eq!(t.url, "https://github.com/acme/api/issues/77");
+        }
+        // Cross-repo and Linear IDs work without a cwd repo
+        assert!(!is_repo_relative_github_shorthand("DEV-123"));
+        assert!(!is_repo_relative_github_shorthand("other/repo!9"));
+        assert_eq!(
+            Target::parse_cli("other/repo!9", "", None).canonical_id(),
+            "pr:other/repo#9"
+        );
+        assert_eq!(
+            Target::parse_cli("DEV-123", "ws", None).canonical_id(),
+            "lin:DEV-123"
+        );
+        // Without cwd repo, PR#123 stays Unknown
+        assert!(!Target::parse_cli("PR#123", "", None).is_supported());
+
+        // From a Linear issue, explicit PR#42 jumps using cwd repo while bare 42 stays Linear
+        let lin = Target::parse("https://linear.app/acme/issue/DEV-10", "");
+        assert_eq!(
+            Target::resolve_jump_with_repo("42", &lin, cwd)
+                .unwrap()
+                .canonical_id(),
+            "lin:DEV-42"
+        );
+        assert_eq!(
+            Target::resolve_jump_with_repo("PR#42", &lin, cwd)
+                .unwrap()
+                .canonical_id(),
+            "pr:acme/api#42"
+        );
+        assert_eq!(
+            Target::resolve_jump_with_repo("issue#42", &lin, cwd)
+                .unwrap()
+                .canonical_id(),
+            "ghi:acme/api#42"
+        );
     }
 }

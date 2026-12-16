@@ -301,3 +301,103 @@ fn setup_prints_all_three_integrations() {
         assert!(!out.stdout.is_empty());
     }
 }
+
+#[test]
+fn cli_resolves_pr_shorthand_from_cwd_git_remote() {
+    let tmp = TempDir::new("pr_cwd");
+    let bin_dir = tmp.path().join("bin");
+    let repo_dir = tmp.path().join("repo");
+    let non_repo_dir = tmp.path().join("plain");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&non_repo_dir).unwrap();
+
+    // Initialize a real local git repo with a GitHub SSH origin remote.
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let remote = Command::new("git")
+        .args(["remote", "add", "origin", "git@github.com:acme/api.git"])
+        .current_dir(&repo_dir)
+        .status()
+        .unwrap();
+    assert!(remote.success());
+
+    // Fake `gh` CLI that verifies sukima passed the inferred full GitHub PR URL.
+    let gh_log = tmp.path().join("gh.log");
+    write_exec(
+        &bin_dir,
+        "gh",
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{}"
+cat <<'EOF'
+{{
+  "number": 123,
+  "title": "Inferred PR from cwd",
+  "state": "OPEN",
+  "isDraft": false,
+  "url": "https://github.com/acme/api/pull/123",
+  "author": {{ "login": "alice" }},
+  "baseRefName": "main",
+  "headRefName": "feat/inferred",
+  "additions": 5,
+  "deletions": 1,
+  "changedFiles": 1,
+  "labels": [],
+  "reviewDecision": "",
+  "body": "Body",
+  "createdAt": "2026-06-15T00:00:00Z",
+  "comments": [],
+  "reviews": []
+}}
+EOF
+"#,
+            gh_log.display()
+        ),
+    );
+
+    let out = Command::new(sukima_bin())
+        .arg("PR#123")
+        .current_dir(&repo_dir)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/opt/homebrew/bin", bin_dir.display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Inferred PR from cwd"), "stdout:\n{stdout}");
+    let logged = fs::read_to_string(&gh_log).unwrap();
+    assert!(
+        logged.contains("https://github.com/acme/api/pull/123"),
+        "gh.log:\n{logged}"
+    );
+
+    // Outside any git repo, `sukima PR#123` fails cleanly with a helpful message.
+    let fail = Command::new(sukima_bin())
+        .arg("PR#123")
+        .current_dir(&non_repo_dir)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/opt/homebrew/bin", bin_dir.display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        stderr.contains("not inside a GitHub git repository"),
+        "stderr:\n{stderr}"
+    );
+}
