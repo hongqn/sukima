@@ -8,6 +8,7 @@ use std::process::Command;
 pub const REX_LUA: &str = include_str!("../../../integrations/rex/sukima.lua");
 pub const HAMMERSPOON_LUA: &str = include_str!("../../../integrations/hammerspoon/sukima.lua");
 pub const MACOS_OPENER_SWIFT: &str = include_str!("../../../integrations/macos/SukimaOpener.swift");
+#[cfg(target_os = "macos")]
 pub const MACOS_OPENER_PLIST: &str = include_str!("../../../integrations/macos/Info.plist");
 pub const TMUX_CONF: &str = r##"# sukima tmux integration (~/.tmux.conf)
 # Press Prefix + O to pick a GitHub PR / Linear Issue / Markdown file from the current pane
