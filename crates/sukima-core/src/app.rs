@@ -7,7 +7,7 @@
 //! the active view.
 
 use crate::ansi::{
-    BOLD, C_BORDER, C_CYAN, C_MUTED, RST, bg_rgb, clip_plain, fg_rgb, highlight_ansi_line,
+    BOLD, C_BORDER, C_CYAN, C_H3, C_MUTED, RST, bg_rgb, clip_plain, fg_rgb, highlight_ansi_line,
     strip_ansi, visible_width, wrap_ansi_line,
 };
 use crate::config::Config;
@@ -37,6 +37,7 @@ pub struct PersistedHistoryEntry {
 pub enum Overlay {
     Links { items: Vec<LinkedItem>, idx: usize },
     DiffFiles { items: Vec<DiffFile>, idx: usize },
+    Help { scroll: usize },
 }
 
 /// External event delivered by the shell crate.
@@ -619,6 +620,11 @@ impl AppState {
                     self.status_msg = "Refreshing…".to_owned();
                     self.refresh_tab(self.active_tab)
                 }
+                KeyEvent::Char('?') => {
+                    self.overlay = Some(Overlay::Help { scroll: 0 });
+                    self.status_msg.clear();
+                    Vec::new()
+                }
                 KeyEvent::Char('O' | ':') | KeyEvent::CtrlK => {
                     self.goto_mode = true;
                     self.goto_input.clear();
@@ -740,8 +746,15 @@ impl AppState {
     }
 
     fn on_overlay_input(&mut self, ev: InputEvent) -> Vec<Effect> {
+        let body_rows = self.body_rows();
         match ev {
             InputEvent::Key(KeyEvent::Esc | KeyEvent::Char('q' | 'Q')) => {
+                self.overlay = None;
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('?'))
+                if matches!(self.overlay, Some(Overlay::Help { .. })) =>
+            {
                 self.overlay = None;
                 Vec::new()
             }
@@ -753,6 +766,9 @@ impl AppState {
                         }
                         Overlay::DiffFiles { items, idx } if !items.is_empty() => {
                             *idx = (*idx + 1) % items.len();
+                        }
+                        Overlay::Help { scroll } => {
+                            *scroll = scroll.saturating_add(1);
                         }
                         _ => {}
                     }
@@ -768,8 +784,35 @@ impl AppState {
                         Overlay::DiffFiles { items, idx } if !items.is_empty() => {
                             *idx = (*idx + items.len() - 1) % items.len();
                         }
+                        Overlay::Help { scroll } => {
+                            *scroll = scroll.saturating_sub(1);
+                        }
                         _ => {}
                     }
+                }
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char(' ') | KeyEvent::PgDn) => {
+                if let Some(Overlay::Help { scroll }) = &mut self.overlay {
+                    *scroll = scroll.saturating_add(body_rows);
+                }
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('b') | KeyEvent::PgUp) => {
+                if let Some(Overlay::Help { scroll }) = &mut self.overlay {
+                    *scroll = scroll.saturating_sub(body_rows);
+                }
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('g') | KeyEvent::Home) => {
+                if let Some(Overlay::Help { scroll }) = &mut self.overlay {
+                    *scroll = 0;
+                }
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('G') | KeyEvent::End) => {
+                if let Some(Overlay::Help { scroll }) = &mut self.overlay {
+                    *scroll = usize::MAX / 2;
                 }
                 Vec::new()
             }
@@ -792,9 +835,12 @@ impl AppState {
                         }
                         Vec::new()
                     }
+                    Overlay::Help { .. } => Vec::new(),
                 }
             }
-            InputEvent::Key(KeyEvent::Char('o')) => {
+            InputEvent::Key(KeyEvent::Char('o'))
+                if matches!(self.overlay, Some(Overlay::Links { .. })) =>
+            {
                 let url = match &self.overlay {
                     Some(Overlay::Links { items, idx }) => items.get(*idx).map(|it| {
                         let parsed = Target::parse(&it.target, &self.target.linear_workspace);
@@ -1074,7 +1120,37 @@ impl AppState {
 
         let is_loading = self.loading[tab_idx] && self.cache[tab_idx].is_none();
 
-        let (lines, top, pct, placements, hidden_count) = if is_loading {
+        let (lines, top, pct, placements, hidden_count) = if let Some(ov) = &mut self.overlay {
+            let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
+            let (top, pct) = match ov {
+                Overlay::Help { scroll } => {
+                    let max_top = ov_lines.len().saturating_sub(body_rows);
+                    let clamped = (*scroll).min(max_top);
+                    *scroll = clamped;
+                    let pct = if ov_lines.len() <= body_rows {
+                        "ALL".to_owned()
+                    } else {
+                        format!("{}%", (clamped + body_rows) * 100 / ov_lines.len().max(1))
+                    };
+                    (clamped, pct)
+                }
+                _ => {
+                    let sel_line = sel_idx + 2;
+                    let top = if sel_line >= body_rows {
+                        (sel_line + 3).saturating_sub(body_rows)
+                    } else {
+                        0
+                    };
+                    let pct = if total > 0 {
+                        format!("{}/{total}", sel_idx + 1)
+                    } else {
+                        String::new()
+                    };
+                    (top, pct)
+                }
+            };
+            (ov_lines, top, pct, Vec::new(), 0usize)
+        } else if is_loading {
             (
                 vec![
                     String::new(),
@@ -1089,20 +1165,6 @@ impl AppState {
                 Vec::new(),
                 0usize,
             )
-        } else if let Some(ov) = &self.overlay {
-            let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
-            let sel_line = sel_idx + 2;
-            let top = if sel_line >= body_rows {
-                (sel_line + 3).saturating_sub(body_rows)
-            } else {
-                0
-            };
-            let pct = if total > 0 {
-                format!("{}/{total}", sel_idx + 1)
-            } else {
-                String::new()
-            };
-            (ov_lines, top, pct, Vec::new(), 0usize)
         } else {
             let doc = self.ensure_rendered(tab).clone();
             let max_top = doc.lines.len().saturating_sub(body_rows);
@@ -1177,17 +1239,30 @@ impl AppState {
             }
         } else if self.search_mode {
             format!(" /{}█   (Enter:Search  Esc:Cancel)", self.search_input)
-        } else if self.overlay.is_some() {
-            " j/k:Select  Enter:Open  o:Browser  Esc/q:Cancel".to_owned()
+        } else if let Some(ov) = &self.overlay {
+            match ov {
+                Overlay::Help { .. } => {
+                    let left = " j/k/Space:Scroll  ?/Esc/q:Close";
+                    let right = format!(" {pct} ");
+                    let gap = cols
+                        .saturating_sub(visible_width(left) + visible_width(&right))
+                        .max(1);
+                    format!("{left}{}{right}", " ".repeat(gap))
+                }
+                Overlay::Links { .. } => {
+                    " j/k:Select  Enter:Open  o:Browser  Esc/q:Cancel".to_owned()
+                }
+                Overlay::DiffFiles { .. } => " j/k:Select  Enter:Jump  Esc/q:Cancel".to_owned(),
+            }
         } else {
             let left = match self.target.kind {
                 TargetKind::GitHubPr => {
-                    " 1:View 2:Diff 3:Chk f:Files /:Find l:Links O:Go c:Cmt y:Copy o:Web q:Quit"
+                    " 1:View 2:Diff 3:Chk f:Files /:Find l:Links O:Go c:Cmt o:Web ?:Help q:Quit"
                 }
                 TargetKind::LinearIssue => {
-                    " [/]:Cmt t:Fold /:Find l:Links O:Go c:Cmt y:Copy i:Img m:Mouse o:Web q:Quit"
+                    " [/]:Cmt t:Fold /:Find l:Links O:Go c:Cmt i:Img m:Mouse o:Web ?:Help q:Quit"
                 }
-                _ => " [/]:Cmt /:Find l:Links O:Go c:Cmt y:Copy i:Img o:Web q:Quit",
+                _ => " [/]:Cmt /:Find l:Links O:Go c:Cmt y:Copy i:Img o:Web ?:Help q:Quit",
             };
             let mut hints = Vec::new();
             if !self.search_query.is_empty() {
@@ -1325,6 +1400,7 @@ fn render_overlay(ov: &Overlay, cols: usize) -> (Vec<String>, usize, usize) {
             *idx,
             items.len(),
         ),
+        Overlay::Help { .. } => (" Keyboard Shortcuts  (?/Esc/q:Close)", 0, 0),
     };
     lines.push(format!("{BOLD}{C_CYAN}{title}{RST}"));
     lines.push(format!("{C_BORDER}{}{RST}", "─".repeat(cols)));
@@ -1368,8 +1444,87 @@ fn render_overlay(ov: &Overlay, cols: usize) -> (Vec<String>, usize, usize) {
                 }
             }
         }
+        Overlay::Help { .. } => {
+            render_help_lines(&mut lines, cols);
+        }
     }
     (lines, sel_idx, total)
+}
+
+fn render_help_lines(lines: &mut Vec<String>, cols: usize) {
+    const SECTIONS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Navigation",
+            &[
+                ("j / k / ↑ / ↓ / wheel", "Scroll line by line"),
+                ("Space / b / PgDn / PgUp", "Scroll full page down / up"),
+                ("Ctrl-d / Ctrl-u", "Scroll half-page down / up"),
+                ("g / G / Home / End", "Jump to top / bottom"),
+                ("] / [", "Jump to next / previous comment"),
+            ],
+        ),
+        (
+            "Jump & Links",
+            &[
+                (
+                    "O / : / Ctrl-k",
+                    "Jump to Linear ID (DEV-123, 123), PR/Issue (#42, PR#42, issue#42, owner/repo!42), or URL",
+                ),
+                (
+                    "l",
+                    "Open linked PRs, Issues, parent, or sub-issues in-place",
+                ),
+                ("Backspace", "Go back in navigation history"),
+            ],
+        ),
+        (
+            "PR Tabs & Diff",
+            &[
+                ("1 / 2 (d) / 3", "Switch PR tabs: Overview / Diff / Checks"),
+                ("f", "Changed files jump overlay (PR Diff)"),
+            ],
+        ),
+        (
+            "Search & View",
+            &[
+                ("/ / n / N", "Search in document / next / previous match"),
+                ("Esc", "Clear search (or quit when no search is active)"),
+                ("t", "Toggle collapsed bot / telemetry comments"),
+                ("i", "Toggle inline Kitty Graphics images"),
+                ("m", "Toggle mouse wheel capture (off for text selection)"),
+            ],
+        ),
+        (
+            "Actions",
+            &[
+                ("c", "Post a comment via $EDITOR"),
+                ("y", "Copy current URL to clipboard (OSC 52)"),
+                (
+                    "o",
+                    "Open in browser (focuses existing Chrome tab on macOS)",
+                ),
+                (
+                    "r",
+                    "Refresh active tab now (also auto-refreshes in background)",
+                ),
+                ("?", "Toggle this keyboard shortcuts help"),
+                ("q / Ctrl-c", "Quit"),
+            ],
+        ),
+    ];
+
+    lines.push(String::new());
+    for (section, entries) in SECTIONS {
+        lines.push(format!("  {BOLD}{C_H3}{section}{RST}"));
+        for (keys, desc) in *entries {
+            let row = format!(
+                "    {BOLD}{C_CYAN}{keys:<24}{RST} {}{desc}{RST}",
+                fg_rgb(216, 222, 233)
+            );
+            lines.extend(wrap_ansi_line(&row, cols));
+        }
+        lines.push(String::new());
+    }
 }
 
 #[cfg(test)]
@@ -1757,5 +1912,41 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn question_mark_toggles_scrollable_help_overlay() {
+        let t1 = Target::parse("https://linear.app/acme/issue/DEV-10", "");
+        let (mut app, _) = AppState::new(
+            t1,
+            Config::default(),
+            vec![],
+            80,
+            18,
+            CellMetrics::default(),
+            0,
+        );
+
+        // `?` opens Help overlay even while initial load is still in progress.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('?'))));
+        assert_eq!(app.overlay, Some(Overlay::Help { scroll: 0 }));
+
+        let frame = app.render_frame(|_| None);
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("Keyboard Shortcuts"));
+        assert!(plain.contains("O / : / Ctrl-k"));
+
+        // `j` scrolls down, `k` scrolls back up, `o` is ignored inside Help.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('j'))));
+        assert_eq!(app.overlay, Some(Overlay::Help { scroll: 1 }));
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('k'))));
+        assert_eq!(app.overlay, Some(Overlay::Help { scroll: 0 }));
+        let effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('o'))));
+        assert!(effs.is_empty());
+        assert_eq!(app.overlay, Some(Overlay::Help { scroll: 0 }));
+
+        // `?` again toggles Help overlay closed.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('?'))));
+        assert!(app.overlay.is_none());
     }
 }

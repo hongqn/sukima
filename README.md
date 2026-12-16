@@ -91,7 +91,7 @@ sukima doctor
 | `c` | Post comment via `$EDITOR` |
 | `t` | Toggle collapsed bot/noise comments |
 | `i` / `m` | Toggle inline Kitty images / mouse wheel |
-| `y` / `o` / `r` / `q` | Copy URL (OSC 52) / open browser / refresh / quit |
+| `y` / `o` / `r` / `?` / `q` | Copy URL (OSC 52) / open browser / refresh / shortcuts help / quit |
 
 ## Integrations
 
