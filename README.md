@@ -20,13 +20,14 @@ Open a side-pane rift right next to your terminal or AI coding agent instead of 
   - **Kitty Graphics Protocol** inline images (async download, cross-platform PNG/JPEG/WebP/GIF decoding, real pixel-aspect cell sizing, GPU texture cache)
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
   - **SGR 1006** mouse wheel scrolling with trackpad burst coalescing (`m` toggles for text selection)
-- **Rich PR & Issue workflows**:
+- **Rich PR, Issue & Markdown workflows**:
   - PR tabs: `1` Overview, `2`/`d` Diff (via `delta` when installed), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
+  - **Markdown viewer**: view local `.md` files (`sukima README.md`, `file:///.../plan.md#L15`, with **2s live-reload**, relative Kitty inline images, and `e` to edit in `$EDITOR`) and GitHub `blob/.../*.md` files (works on private repos via `gh`)
   - `f` changed-files jump overlay in Diff view
-  - `[` / `]` jump between comments, `/` search (`n`/`N`), `t` toggle configurable collapsible bot/noise comments
-  - `l` traverse linked PRs / Issues / sub-issues / parent / branch Linear IDs in-place, `O` / `:` / `Ctrl-k` jump directly to any issue or PR (`DEV-1234`, bare `1234`, `#42`, `pr#42`, `issue#42`, `owner/repo#42`, or URL), `Backspace` navigates back (persisted across invocations)
-  - `c` post comments via `$EDITOR`
-  - `o` smart browser open (deduplicates & focuses existing Chrome tabs on macOS)
+  - `[` / `]` jump between comments, `/` search (`n`/`N`), `t` toggle configurable collapsible bot/noise comments, `?` floating shortcuts modal
+  - `l` traverse linked PRs / Issues / sub-issues / parent / branch Linear IDs / relative `.md` docs in-place, `O` / `:` / `Ctrl-k` jump directly to any issue, PR, or `.md` (`DEV-1234`, bare `1234`, `#42`, `PR#42`, `issue#42`, `owner/repo!42`, `README.md`, or URL), `Backspace` navigates back (persisted across invocations)
+  - `c` post comments via `$EDITOR`, `e` edit local `.md` via `$EDITOR`
+  - `o` smart external open (deduplicates & focuses existing Chrome tabs on macOS; opens local `.md` in your configured Markdown app)
 - **Zero-config providers**:
   - **GitHub**: uses `gh` CLI (reuses existing auth, 2FA, and GitHub Enterprise config)
   - **Linear**: direct **GraphQL API** when `LINEAR_API_KEY` is set (fast, no Node required), with automatic fallback to `@schpet/linear-cli`
@@ -88,8 +89,8 @@ sukima doctor
 | `1` / `2` (`d`) / `3` | PR tabs: Overview / Diff / Checks |
 | `f` | Changed files jump overlay (PR Diff) |
 | `/` / `n` / `N` / `Esc` | Search / next / prev / clear |
-| `O` / `:` / `Ctrl-k` | Jump directly to any Linear issue (`DEV-123`, `123`), GitHub PR/Issue (`#42`, `pr#42`, `issue#42`, `owner/repo#42`, `owner/repo!42`), or URL |
-| `l` / `Backspace` | Open linked Issue/PR in-place / go back |
+| `O` / `:` / `Ctrl-k` | Jump directly to any Linear issue (`DEV-123`, `123`), GitHub PR/Issue (`#42`, `PR#42`, `issue#42`, `owner/repo!42`), `.md` file, or URL |
+| `l` / `Backspace` | Open linked Issue / PR / `.md` in-place / go back |
 | `c` / `e` | Post comment via `$EDITOR` / edit local `.md` file via `$EDITOR` |
 | `t` | Toggle collapsed bot/noise comments |
 | `i` / `m` | Toggle inline Kitty images / mouse wheel |
@@ -97,7 +98,7 @@ sukima doctor
 
 ## Integrations
 
-**Hammerspoon is completely optional.** You get the full TUI, pane reuse, browser tab deduplication, and keyboard-driven link picking with zero extra macOS apps.
+**No third-party macOS automation apps required.** You get the full TUI, pane reuse, browser tab deduplication, keyboard-driven link picking, and native `Cmd+Click` interception (`SukimaOpener.app`) out of the box.
 
 ### 1. Rex — Keyboard Screen Link Picker (Zero extra tools)
 
@@ -150,6 +151,7 @@ sukima.install({ browser_bundle = "com.google.Chrome" })
 ```js
 const isTracked = (url) =>
   /^https?:\/\/github\.com\/[^/]+\/[^/]+\/(pull|issues)\/\d+/.test(url) ||
+  /^https?:\/\/github\.com\/[^/]+\/[^/]+\/blob\/[^/]+\/.+\.(md|markdown)($|[?#])/i.test(url) ||
   /^https?:\/\/linear\.app\/[^/]+\/issue\/[A-Za-z][A-Za-z0-9]*-\d+/.test(url);
 
 export default {
