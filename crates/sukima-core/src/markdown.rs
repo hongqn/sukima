@@ -670,6 +670,68 @@ fn extract_html_img_src(html: &str) -> Option<&str> {
     Some(&inner[..end])
 }
 
+/// Zero-allocation Markdown table column width allocator.
+///
+/// Writes allocated column widths into `out[..n]` (`n = nat_widths.len().min(out.len())`).
+/// Proved with Kani: overflow-free, division-by-zero-free, every column `>= 2`, and
+/// whenever `width >= n * 5 + 1`, `sum(out[..n]) + n * 3 + 1 <= width`.
+pub fn compute_table_col_widths_into(
+    nat_widths: &[usize],
+    width: usize,
+    out: &mut [usize],
+) -> usize {
+    let n = nat_widths.len().min(out.len());
+    if n == 0 {
+        return 0;
+    }
+    let border_overhead = n.saturating_mul(3).saturating_add(1);
+    let avail = width
+        .saturating_sub(border_overhead)
+        .max(n.saturating_mul(2));
+    let min_col = if avail >= n.saturating_mul(6) {
+        6
+    } else if avail >= n.saturating_mul(4) {
+        4
+    } else {
+        2
+    };
+    let floor_col = min_col.min(4);
+
+    let mut total: usize = 0;
+    for &w in &nat_widths[..n] {
+        total = total.saturating_add(w.max(floor_col));
+    }
+
+    if total > avail {
+        let mut sum: usize = 0;
+        for i in 0..n {
+            let nat = nat_widths[i].max(floor_col);
+            let scaled = ((nat as u128).saturating_mul(avail as u128) / (total as u128)) as usize;
+            let w = scaled.max(min_col);
+            out[i] = w;
+            sum = sum.saturating_add(w);
+        }
+        if sum < avail {
+            out[n - 1] = out[n - 1].saturating_add(avail - sum);
+        } else if sum > avail {
+            let mut excess = sum - avail;
+            for cell_w in &mut out[..n] {
+                if *cell_w > min_col && excess > 0 {
+                    let take = (*cell_w - min_col).min(excess);
+                    *cell_w -= take;
+                    excess -= take;
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            out[i] = nat_widths[i].max(floor_col);
+        }
+    }
+
+    n
+}
+
 /// Render a Markdown table with rounded Unicode box borders and auto-wrapped columns.
 #[must_use]
 pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
@@ -688,43 +750,8 @@ pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
         }
     }
 
-    let border_overhead = ncols * 3 + 1;
-    let avail = width.saturating_sub(border_overhead).max(ncols * 2);
-    let min_col = if avail >= ncols * 6 {
-        6
-    } else if avail >= ncols * 4 {
-        4
-    } else {
-        2
-    };
-    let total: usize = nat_widths.iter().sum();
-    let mut col_widths = if total > avail {
-        let mut ws: Vec<usize> = nat_widths
-            .iter()
-            .map(|&w| (w * avail / total.max(1)).max(min_col))
-            .collect();
-        let sum: usize = ws.iter().sum();
-        if sum < avail {
-            if let Some(last) = ws.last_mut() {
-                *last += avail - sum;
-            }
-        } else if sum > avail {
-            let mut excess = sum - avail;
-            for w in &mut ws {
-                if *w > min_col && excess > 0 {
-                    let take = (*w - min_col).min(excess);
-                    *w -= take;
-                    excess -= take;
-                }
-            }
-        }
-        ws
-    } else {
-        nat_widths
-    };
-    for w in &mut col_widths {
-        *w = (*w).max(min_col.min(4));
-    }
+    let mut col_widths = vec![0usize; ncols];
+    compute_table_col_widths_into(&nat_widths, width, &mut col_widths);
 
     let clamp_row = |line: String| -> String {
         if styled_width(&line) > width {
@@ -783,6 +810,38 @@ pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
     }
     out.push(border("╰", "┴", "╯"));
     out
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_table_col_widths_fit_terminal_width() {
+        let n: usize = kani::any();
+        kani::assume((1..=4).contains(&n));
+        let width: usize = kani::any();
+        kani::assume(width <= 500);
+        let n0: usize = kani::any();
+        let n1: usize = kani::any();
+        let n2: usize = kani::any();
+        let n3: usize = kani::any();
+        kani::assume(n0 <= 1_000 && n1 <= 1_000 && n2 <= 1_000 && n3 <= 1_000);
+        let nat = [n0, n1, n2, n3];
+        let mut out = [0usize; 4];
+        let got = compute_table_col_widths_into(&nat[..n], width, &mut out);
+        assert_eq!(got, n);
+        let mut sum = 0usize;
+        for i in 0..n {
+            assert!(out[i] >= 2);
+            sum = sum.saturating_add(out[i]);
+        }
+        let border_overhead = n * 3 + 1;
+        if width > n * 5 {
+            assert!(sum + border_overhead <= width);
+        }
+    }
 }
 
 #[cfg(test)]

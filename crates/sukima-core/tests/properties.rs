@@ -5,6 +5,7 @@ use sukima_core::ansi::{
     fit_ansi, has_unclosed_osc8, highlight_ansi_line, osc8, slice_plain_cols, strip_ansi,
     styled_width, visible_width, wrap_ansi_line,
 };
+use sukima_core::app::remap_scroll_on_resize;
 use sukima_core::config::Config;
 use sukima_core::diff::{
     DiffSide, PendingReview, clamp_cursor_and_scroll, normalize_line_endpoints, parse_unified_diff,
@@ -12,7 +13,9 @@ use sukima_core::diff::{
 };
 use sukima_core::input::InputParser;
 use sukima_core::kitty::{CellMetrics, ImageDims, calc_cell_box, encode_transmit_chunks};
-use sukima_core::markdown::{ImageSlot, MarkdownOpts, render_markdown};
+use sukima_core::markdown::{
+    ImageSlot, MarkdownOpts, compute_table_col_widths_into, render_markdown,
+};
 use sukima_core::model::LinearComment;
 use sukima_core::pane::{BlockInfo, WindowView, plan_open};
 use sukima_core::render::order_threaded_comments;
@@ -381,5 +384,41 @@ proptest! {
                 strip_ansi(ln)
             );
         }
+    }
+
+    /// Table column width allocator always fits terminal width when `width >= n * 5 + 1`.
+    #[test]
+    fn table_col_width_allocator_fits_and_never_panics(
+        nat in prop::collection::vec(0usize..2000, 1..=8),
+        width in 0usize..300,
+    ) {
+        let mut out = vec![0usize; nat.len()];
+        let got = compute_table_col_widths_into(&nat, width, &mut out);
+        prop_assert_eq!(got, nat.len());
+        let sum: usize = out.iter().sum();
+        for &w in &out {
+            prop_assert!(w >= 2);
+        }
+        if width > nat.len() * 5 {
+            prop_assert!(sum + nat.len() * 3 < width);
+        }
+    }
+
+    /// `remap_scroll_on_resize` is bounded and monotonic across arbitrary `usize` values.
+    #[test]
+    fn scroll_remap_on_resize_is_bounded_and_monotonic(
+        a in any::<usize>(),
+        b in any::<usize>(),
+        old_len in any::<usize>(),
+        new_len in any::<usize>(),
+        body_rows in 0usize..200,
+    ) {
+        let (s1, s2) = (a.min(b), a.max(b));
+        let r1 = remap_scroll_on_resize(s1, old_len, new_len, body_rows);
+        let r2 = remap_scroll_on_resize(s2, old_len, new_len, body_rows);
+        let max_top = new_len.saturating_sub(body_rows.max(1));
+        prop_assert!(r1 <= max_top);
+        prop_assert!(r2 <= max_top);
+        prop_assert!(r1 <= r2);
     }
 }

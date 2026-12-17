@@ -1653,11 +1653,8 @@ impl AppState {
             }
         } else if old_scroll > 0 && old_len > 0 && self.cache[tab_idx].is_some() {
             let new_len = self.ensure_rendered(tab).lines.len();
-            if new_len > 0 {
-                let mapped = old_scroll.saturating_mul(new_len) / old_len;
-                let max_top = new_len.saturating_sub(self.body_rows());
-                self.scroll_pos[tab_idx] = mapped.min(max_top);
-            }
+            self.scroll_pos[tab_idx] =
+                remap_scroll_on_resize(old_scroll, old_len, new_len, self.body_rows());
         }
 
         if !self.search_query.is_empty() {
@@ -2295,6 +2292,30 @@ impl AppState {
             *drafts_by_file.entry(p.clone()).or_default() += 1;
         }
         (threads_by_file, drafts_by_file)
+    }
+}
+
+/// Proportionally remap a vertical scroll offset when document line count changes on resize.
+///
+/// Proved with Kani: overflow-free across the full `usize` range, preserves top (`0 => 0`),
+/// strictly bounded by `new_len.saturating_sub(body_rows.max(1))`, and monotonic in `old_scroll`.
+#[must_use]
+pub const fn remap_scroll_on_resize(
+    old_scroll: usize,
+    old_len: usize,
+    new_len: usize,
+    body_rows: usize,
+) -> usize {
+    if old_scroll == 0 || old_len == 0 || new_len == 0 {
+        return 0;
+    }
+    let eff_rows = if body_rows == 0 { 1 } else { body_rows };
+    let max_top = new_len.saturating_sub(eff_rows);
+    let mapped = (old_scroll as u128).saturating_mul(new_len as u128) / (old_len as u128);
+    if mapped > max_top as u128 {
+        max_top
+    } else {
+        mapped as usize
     }
 }
 
@@ -3573,6 +3594,33 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
         }
     }
     lines
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_remap_scroll_on_resize_bounded_and_monotonic() {
+        let s1: usize = kani::any();
+        let s2: usize = kani::any();
+        let old_len: usize = kani::any();
+        let new_len: usize = kani::any();
+        let body_rows: usize = kani::any();
+        kani::assume(s1 <= s2);
+
+        let r1 = remap_scroll_on_resize(s1, old_len, new_len, body_rows);
+        let r2 = remap_scroll_on_resize(s2, old_len, new_len, body_rows);
+
+        let eff_rows = if body_rows == 0 { 1 } else { body_rows };
+        let max_top = new_len.saturating_sub(eff_rows);
+        assert!(r1 <= max_top);
+        assert!(r2 <= max_top);
+        assert!(r1 <= r2);
+        if s1 == 0 || old_len == 0 || new_len == 0 {
+            assert_eq!(r1, 0);
+        }
+    }
 }
 
 #[cfg(test)]
