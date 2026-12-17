@@ -5,32 +5,33 @@ A fast, modern terminal TUI viewer for **GitHub Pull Requests**, **GitHub Issues
 Open a side-pane rift right next to your terminal or AI coding agent instead of losing focus to 50 duplicate browser tabs.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="sukima demo: pick a GitHub PR or Linear link from your terminal, inspect overview, delta diff, changed files, CI checks, follow linked Linear issues in-place, and jump back with Backspace" width="900">
+  <img src="docs/demo.gif" alt="sukima demo: modern split-pane PR Overview with pill tabs, structured TrueColor Diff with inline review threads, multi-line visual selection, pending inline drafts, floating Pull Request Review modal, Changed Files diffstat picker, live floating search, Quick Jump Command Palette, Linear Blocked by/Blocking view, and floating shortcuts modal" width="900">
   <br>
-  <sub><em>Pick a PR or Linear link from your agent terminal → inspect Overview, prefetched <code>delta</code> Diff, Files &amp; Checks → follow linked Linear issues in-place (<code>l</code>) → jump back (<code>Backspace</code>).</em></sub>
+  <sub><em>Pick a PR or Linear link from your terminal → modern pill-tab PR Overview → structured Diff with inline threads, multi-line <code>V</code> review drafts &amp; floating <code>R</code> Review submit modal → floating Changed Files (<code>f</code>) &amp; live <code>/</code> Search → <code>O</code> Quick Jump Command Palette → Linear <code>Blocked by</code>/<code>Blocking</code> view.</em></sub>
 </p>
 
 ## Features
 
-- **Modern terminal native**:
+- **Modern floating TUI & terminal native**:
+  - **Floating rounded modals with soft drop shadows** over dimmed backdrops: `O` / `Ctrl-k` **Quick Jump Command Palette** (live target preview badge + fuzzy Linked & Recent picker), top-right docked **live incremental `/` search** (highlights as you type, `Esc` restores scroll), floating **`l` Links** & **`f` Changed Files** pickers (with 5-block GitHub-style `■■■□□` diffstat bars + per-file thread/draft badges), **`R` PR Review** modal, and **`?` Shortcuts** modal
+  - **Modern chrome**: pill-tab header with semantic type glyphs (`⎇` / `◈` / `⊙` / `▤`), back-stack pill, pending review counter badge, keycap-styled bottom bar, and semantic colored status toasts
   - **DEC Mode 2026** synchronized output (tear-free atomic frame rendering)
   - **24-bit TrueColor** semantic badges using exact Linear & GitHub hex colors
   - **SGR underline styles** (colored dotted/curly underlines), italic, strikethrough
   - **OSC 8** clickable hyperlinks cleanly preserved across line wraps
   - **Kitty Graphics Protocol** inline images (async download, cross-platform PNG/JPEG/WebP/GIF decoding, real pixel-aspect cell sizing, GPU texture cache)
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
-  - **SGR 1006** mouse wheel scrolling with trackpad burst coalescing (`m` toggles for text selection)
-- **Rich PR, Issue & Markdown workflows**:
-  - PR tabs: `1` Overview, `2`/`d` interactive **Diff & Review** (line cursor, inline review threads, multi-line `V` range selection, batch pending review drafts, and `R` Approve / Request Changes / Comment submit modal), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
+  - **SGR 1006** mouse wheel scrolling + click-to-focus diff lines (`m` toggles for text selection)
+- **Rich PR Review, Linear & Markdown workflows**:
+  - **Full PR Review Mode**: `1` Overview, `2`/`d` interactive **Structured Diff** (line cursor, inline GitHub `reviewThreads`, multi-line `V` hunk range selection, local `[PENDING]` inline comments & thread replies via `$EDITOR`, and `R` batch **Approve / Request Changes / Comment** submit modal), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
+  - **Linear Issues**: direct **GraphQL API** (via `LINEAR_API_KEY` or `linear auth token`) showing **`Blocked by`**, **`Blocking`**, **`Sub-issues`**, dedicated **`Pull Requests`** section with live PR status pills, and cycle-safe threaded comments
   - **Markdown viewer**: view local `.md` files (`sukima README.md`, `file:///.../plan.md#L15`, with **2s live-reload**, relative Kitty inline images, and `e` to edit in `$EDITOR`) and GitHub `blob/.../*.md` files (works on private repos via `gh`)
-  - `f` changed-files jump overlay in Diff view
-  - `[` / `]` jump between comments, `/` search (`n`/`N`), `t` toggle configurable collapsible bot/noise comments, `?` floating shortcuts modal
-  - `l` traverse linked PRs / Issues / sub-issues / parent / branch Linear IDs / relative `.md` docs in-place, `O` / `:` / `Ctrl-k` jump directly to any issue, PR, or `.md` (`DEV-1234`, bare `1234`, `#42`, `PR#42`, `issue#42`, `owner/repo!42`, `README.md`, or URL), `Backspace` navigates back (persisted across invocations)
-  - `c` post comments via `$EDITOR`, `e` edit local `.md` via `$EDITOR`
+  - `[` / `]` jump between comments or review threads, `t` toggle collapsed bot/noise comments (or resolved review threads in Diff)
+  - `O` / `:` / `Ctrl-k` Quick Jump Command Palette (`DEV-1234`, bare `1234`, `#42`, `PR#42`, `issue#42`, `owner/repo!42`, `README.md`, URL, or fuzzy search over linked/recent items), `l` floating linked-items picker, `Backspace` navigates back (persisted across invocations)
   - `o` smart external open (deduplicates & focuses existing Chrome tabs on macOS; opens local `.md` in your configured Markdown app)
 - **Zero-config providers**:
-  - **GitHub**: uses `gh` CLI (reuses existing auth, 2FA, and GitHub Enterprise config)
-  - **Linear**: direct **GraphQL API** when `LINEAR_API_KEY` is set (fast, no Node required), with automatic fallback to `@schpet/linear-cli`
+  - **GitHub**: uses `gh` CLI (reuses existing auth, 2FA, and GitHub Enterprise config — zero extra diff binaries required)
+  - **Linear**: direct **GraphQL API** via `LINEAR_API_KEY` or `linear auth token`, with automatic fallback to `@schpet/linear-cli`
 - **Single binary for everything**: TUI viewer (`sukima <target>`), multiplexer pane reuse (`sukima open`), browser tab dedup (`sukima browser`), screen link extraction (`sukima extract`), setup helpers (`sukima setup`), and diagnostics (`sukima doctor`).
 
 ## Installation
@@ -49,7 +50,7 @@ cargo xtask install
 
 ### Prerequisites
 
-- **GitHub**: [`gh`](https://cli.github.com/) (`gh auth login`), optional [`delta`](https://github.com/dandavison/delta) for syntax-highlighted diffs
+- **GitHub**: [`gh`](https://cli.github.com/) (`gh auth login`)
 - **Linear**: set `LINEAR_API_KEY` **or** install [`@schpet/linear-cli`](https://github.com/schpet/linear-cli)
 
 ## Quick Start
@@ -87,12 +88,12 @@ sukima doctor
 | `g` / `G` | Top / bottom |
 | `]` / `[` | Next / previous comment |
 | `1` / `2` (`d`) / `3` | PR tabs: Overview / Diff / Checks |
-| `f` | Changed files jump overlay (PR Diff) |
+| `f` | Floating Changed Files modal with diffstat bars & review counts (PR Diff) |
 | `V` / `c` / `x` / `C` (Diff) | Multi-line range select / add-reply-edit inline draft / delete draft / top-level PR comment |
-| `R` (PR) | Open Review modal (`1`/`2`/`3`: Comment/Approve/Request Changes, `e`: edit, `d`: delete, `S`: submit) |
-| `/` / `n` / `N` / `Esc` | Search / next / prev / clear |
-| `O` / `:` / `Ctrl-k` | Jump directly to any Linear issue (`DEV-123`, `123`), GitHub PR/Issue (`#42`, `PR#42`, `issue#42`, `owner/repo!42`), `.md` file, or URL |
-| `l` / `Backspace` | Open linked Issue / PR / `.md` in-place / go back |
+| `R` (PR) | Floating Review modal (`1`/`2`/`3`: Comment/Approve/Request Changes, `e`: edit, `d`: delete, `S`: submit) |
+| `/` / `n` / `N` / `Esc` | Live floating incremental search / next / prev / cancel & restore scroll |
+| `O` / `:` / `Ctrl-k` | Floating **Quick Jump Command Palette** (ID, URL, or fuzzy filter over linked & recent items) |
+| `l` / `Backspace` | Floating linked Issue / PR / `.md` picker / go back in history |
 | `c` / `e` | Post comment via `$EDITOR` / edit local `.md` file via `$EDITOR` |
 | `t` | Toggle collapsed bot/noise comments (or resolved review threads in PR Diff) |
 | `i` / `m` | Toggle inline Kitty images / mouse wheel |

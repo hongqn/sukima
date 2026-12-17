@@ -2373,8 +2373,8 @@ fn composite_floating_modal(
     // Top border: `╭─ Title ────────────── Right ─╮`
     let title_w = styled_width(spec.title);
     let tr_w = styled_width(spec.title_right);
-    let top_border = if !spec.title_right.is_empty() && box_w >= 6 + title_w + tr_w {
-        let mid = box_w - 5 - title_w - tr_w;
+    let top_border = if !spec.title_right.is_empty() && box_w >= 5 + title_w + tr_w {
+        let mid = box_w - 4 - title_w - tr_w;
         format!(
             "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{}{RST}{modal_bg}{border_fg}{}{}{modal_bg}{border_fg}─╮{RST}",
             spec.title,
@@ -2398,8 +2398,8 @@ fn composite_floating_modal(
     // Bottom border: `╰─ Hints ─────────────── 1/5 ─╯`
     let fl_w = styled_width(spec.footer_left);
     let fr_w = styled_width(spec.footer_right);
-    let bot_border = if !spec.footer_right.is_empty() && box_w >= 6 + fl_w + fr_w {
-        let mid = box_w - 5 - fl_w - fr_w;
+    let bot_border = if !spec.footer_right.is_empty() && box_w >= 5 + fl_w + fr_w {
+        let mid = box_w - 4 - fl_w - fr_w;
         format!(
             "{modal_bg}{border_fg}╰─{C_MUTED}{}{RST}{modal_bg}{border_fg}{}{C_CYAN}{}{RST}{modal_bg}{border_fg}─╯{RST}",
             spec.footer_left,
@@ -2678,10 +2678,10 @@ fn compose_search_pill(
     };
     let tw = styled_width(title);
     let bw = styled_width(&badge);
-    let top_border = if !badge.is_empty() && box_w >= 6 + tw + bw {
+    let top_border = if !badge.is_empty() && box_w >= 5 + tw + bw {
         format!(
             "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title}{RST}{modal_bg}{border_fg}{}{badge}{modal_bg}{border_fg}─╮{RST}",
-            "─".repeat(box_w - 5 - tw - bw)
+            "─".repeat(box_w - 4 - tw - bw)
         )
     } else {
         format!(
@@ -2941,14 +2941,14 @@ fn compose_review_modal(
 
     // Row 0: Verdict selector
     let verdict_row = {
+        let row_bg = if sel == 0 { &sel_bg } else { &modal_bg };
         let mk = |v: ReviewVerdict, hex: &str, rgb: (u8, u8, u8)| {
             if review.verdict == v {
-                pill(v.label(), Some(hex), rgb)
+                format!("{}{row_bg}", pill(v.label(), Some(hex), rgb))
             } else {
-                format!("{C_MUTED} {} {RST}", v.label())
+                format!("{row_bg}{C_MUTED} {} {RST}{row_bg}", v.label())
             }
         };
-        let row_bg = if sel == 0 { &sel_bg } else { &modal_bg };
         format!(
             "{row_bg}{BOLD}Verdict:{RST}{row_bg}  {}  {}  {}{RST}{row_bg}",
             mk(ReviewVerdict::Comment, "#5e81ac", (94, 129, 172)),
