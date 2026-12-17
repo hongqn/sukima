@@ -12,6 +12,7 @@ use sukima_core::diff::{
 };
 use sukima_core::input::InputParser;
 use sukima_core::kitty::{CellMetrics, ImageDims, calc_cell_box, encode_transmit_chunks};
+use sukima_core::markdown::{ImageSlot, MarkdownOpts, render_markdown};
 use sukima_core::model::LinearComment;
 use sukima_core::pane::{BlockInfo, WindowView, plan_open};
 use sukima_core::render::order_threaded_comments;
@@ -347,6 +348,38 @@ proptest! {
             prop_assert!(c < total);
             prop_assert!(c >= top);
             prop_assert!(c < top + eff_rows);
+        }
+    }
+
+    /// Markdown reflow (headings, paragraphs, tables, code blocks) never overflows terminal width.
+    #[test]
+    fn markdown_reflow_respects_arbitrary_terminal_width(width in 30usize..140) {
+        let md = "# Long Heading With Many Words And 隙間 CJK Characters\n\n\
+                  ## Secondary Heading For Narrow Width Stress Test\n\n\
+                  A paragraph with **bold**, `inline_code`, and https://github.com/acme/api/pull/42.\n\n\
+                  | Column One | Column Two | Column Three | Column Four |\n\
+                  | --- | --- | --- | --- |\n\
+                  | alpha_value | beta_value | gamma_value | delta_value |\n";
+        let rendered = render_markdown(
+            md,
+            MarkdownOpts {
+                width,
+                linear_workspace: "acme",
+                indent: "",
+                ignored_prefixes: &Config::default().ignored_prefixes(),
+                show_images: false,
+                cell: CellMetrics::default(),
+                image_base_dir: None,
+            },
+            |_| ImageSlot::Failed,
+        );
+        for ln in &rendered.lines {
+            prop_assert!(
+                styled_width(ln) <= width,
+                "width={width}, actual={}, line={:?}",
+                styled_width(ln),
+                strip_ansi(ln)
+            );
         }
     }
 }

@@ -12,7 +12,7 @@ expression: plain
 ☑ TLA+ model
 ☐ E2E test
 
-─── Activity (1) ──────────────────────────────────────────────────────────
+─── Activity (1) ───────────────────────────────────────────────────────────
 
 @bob  CHANGES REQUESTED  1h ago
   Please add a replay test for the Naive.cfg trace.

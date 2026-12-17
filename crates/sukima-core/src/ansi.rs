@@ -310,7 +310,7 @@ pub fn clean_pty_text(text: &str) -> String {
 /// reopening active SGR styles and OSC 8 hyperlinks across every line break.
 #[must_use]
 pub fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
-    let width = width.max(8);
+    let width = width.max(2);
     let line = line.trim_end_matches('\r');
     let line = match line.rfind('\r') {
         Some(idx) => &line[idx + 1..],

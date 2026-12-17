@@ -3,7 +3,7 @@
 
 use crate::ansi::{
     BOLD, C_BORDER, C_CYAN, C_GREEN, C_H2, C_H3, C_MUTED, C_PURPLE, C_RED, DIM, ITALIC, RST,
-    fg_rgb, osc8, pad_ansi, pill, ul_curly_rgb, wrap_ansi_line,
+    fg_rgb, fit_ansi, osc8, pill, styled_width, ul_curly_rgb, wrap_ansi_line,
 };
 use crate::config::Config;
 use crate::kitty::{CellMetrics, ImagePlacement};
@@ -513,11 +513,15 @@ where
 
     if !issue.comments.is_empty() {
         let ordered = order_threaded_comments(&issue.comments);
-        doc.lines.push(format!(
-            "{C_BORDER}─── {BOLD}{}Comments ({}){RST} {C_BORDER}{}{RST}",
+        let div_prefix = format!(
+            "{C_BORDER}─── {BOLD}{}Comments ({}){RST} ",
             fg_rgb(216, 222, 233),
             ordered.len(),
-            "─".repeat(width.saturating_sub(18).max(4))
+        );
+        let tail_len = width.saturating_sub(styled_width(&div_prefix)).max(3);
+        doc.lines.push(format!(
+            "{div_prefix}{C_BORDER}{}{RST}",
+            "─".repeat(tail_len)
         ));
         doc.lines.push(String::new());
 
@@ -531,10 +535,11 @@ where
                 && hide_collapsed
             {
                 doc.hidden_count += 1;
-                doc.lines.push(format!(
+                let line = format!(
                     "{indent}{DIM}{C_MUTED}▸ @{} · {age}  [{collapse_lbl} — press t to show]{RST}",
                     c.author
-                ));
+                );
+                doc.lines.extend(wrap_ansi_line(&line, width));
                 doc.lines.push(String::new());
                 continue;
             }
@@ -544,10 +549,11 @@ where
             } else {
                 C_GREEN
             };
-            doc.lines.push(format!(
+            let hdr_line = format!(
                 "{indent}{BOLD}{author_color}@{}{RST}  {DIM}{ITALIC}{C_MUTED}{age}{RST}",
                 c.author
-            ));
+            );
+            doc.lines.extend(wrap_ansi_line(&hdr_line, width));
             let body_indent = format!("{indent}  ");
             let md = render_markdown(
                 &c.body,
@@ -680,11 +686,15 @@ where
     }
 
     if !item.timeline.is_empty() {
-        doc.lines.push(format!(
-            "{C_BORDER}─── {BOLD}{}Activity ({}){RST} {C_BORDER}{}{RST}",
+        let div_prefix = format!(
+            "{C_BORDER}─── {BOLD}{}Activity ({}){RST} ",
             fg_rgb(216, 222, 233),
             item.timeline.len(),
-            "─".repeat(width.saturating_sub(18).max(4))
+        );
+        let tail_len = width.saturating_sub(styled_width(&div_prefix)).max(3);
+        doc.lines.push(format!(
+            "{div_prefix}{C_BORDER}{}{RST}",
+            "─".repeat(tail_len)
         ));
         doc.lines.push(String::new());
 
@@ -695,10 +705,11 @@ where
                 && hide_collapsed
             {
                 doc.hidden_count += 1;
-                doc.lines.push(format!(
+                let line = format!(
                     "{DIM}{C_MUTED}▸ @{} · {age}  [{collapse_lbl} — press t to show]{RST}",
                     entry.author
-                ));
+                );
+                doc.lines.extend(wrap_ansi_line(&line, width));
                 doc.lines.push(String::new());
                 continue;
             }
@@ -720,7 +731,7 @@ where
                 hdr.push_str(&format!("  {C_MUTED}[{}]{RST}", entry.review_state));
             }
             hdr.push_str(&format!("  {DIM}{ITALIC}{C_MUTED}{age}{RST}"));
-            doc.lines.push(hdr);
+            doc.lines.extend(wrap_ansi_line(&hdr, width));
             if !entry.body.trim().is_empty() {
                 let md = render_markdown(
                     &entry.body,
@@ -772,7 +783,7 @@ fn push_card_lines(lines: &mut Vec<String>, content: &str, inner_w: usize) {
     for wl in wrap_ansi_line(content, inner_w) {
         lines.push(format!(
             "{C_BORDER}│ {RST}{}{C_BORDER} │{RST}",
-            pad_ansi(&wl, inner_w, "")
+            fit_ansi(&wl, inner_w, "")
         ));
     }
 }

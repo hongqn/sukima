@@ -6,7 +6,7 @@
 
 use crate::browser::{find_bin, open_in_browser};
 use crate::provider::{fetch_image_png, fetch_tab, post_comment, submit_github_review};
-use crate::tty_size::terminal_geometry;
+use crate::tty_size::{install_sigwinch_handler, take_sigwinch, terminal_geometry};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -115,6 +115,7 @@ fn run_interactive(
     config: Config,
     cwd_github_repo: Option<(String, String)>,
 ) -> Result<(), String> {
+    install_sigwinch_handler();
     let (cols, rows, cell) = terminal_geometry();
     let prior_history = load_persisted_history();
     let (mut app, init_effects) =
@@ -179,14 +180,16 @@ fn run_interactive(
     draw_frame(&mut app, &mut gpu_cache, &mut stdout, &mut last_frame)?;
 
     loop {
-        let msg = rx.recv_timeout(Duration::from_millis(50));
+        let msg = rx.recv_timeout(Duration::from_millis(20));
         let mut need_redraw = false;
         let mut pending_effects = Vec::new();
 
-        // Check for terminal resize every tick.
+        // Check for terminal resize immediately on SIGWINCH or every tick.
+        let winch = take_sigwinch();
         let cur_size = terminal_geometry();
-        if cur_size != last_size {
+        if winch || cur_size != last_size {
             last_size = cur_size;
+            last_frame.clear();
             pending_effects.extend(app.handle(AppEvent::Resize {
                 cols: cur_size.0,
                 rows: cur_size.1,

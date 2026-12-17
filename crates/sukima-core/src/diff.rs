@@ -8,7 +8,7 @@
 
 use crate::ansi::{
     BOLD, C_BORDER, C_CYAN, C_GREEN, C_H2, C_MUTED, C_PURPLE, C_RED, C_YELLOW, DIM, ITALIC, RST,
-    bg_rgb, fg_rgb, pad_ansi, pill, styled_width, wrap_ansi_line,
+    bg_rgb, fg_rgb, fit_ansi, pill, styled_width, wrap_ansi_line,
 };
 use crate::render::rel_time;
 use serde::{Deserialize, Serialize};
@@ -946,9 +946,9 @@ pub fn render_diff_doc(
             path: file.path.clone(),
         });
         for seg in wrap_ansi_line(&header_inner, width.saturating_sub(4).max(16)) {
-            let padded = pad_ansi(&seg, width.saturating_sub(4).max(16), "");
+            let fitted = fit_ansi(&seg, width.saturating_sub(4).max(16), "");
             out.lines
-                .push(format!("{C_BORDER}│ {RST}{padded}{C_BORDER} │{RST}"));
+                .push(format!("{C_BORDER}│ {RST}{fitted}{C_BORDER} │{RST}"));
             out.row_meta.push(DiffRowMeta::FileHeader {
                 path: file.path.clone(),
             });
@@ -967,12 +967,12 @@ pub fn render_diff_doc(
         }
 
         for (hi, hunk) in file.hunks.iter().enumerate() {
-            let htext = pad_ansi(
+            let htext = fit_ansi(
                 &format!("{hunk_bg}{C_CYAN}  {}{RST}", hunk.header),
                 width,
                 &hunk_bg,
             );
-            out.lines.push(format!("{htext}{RST}"));
+            out.lines.push(htext);
             out.row_meta.push(DiffRowMeta::HunkHeader {
                 path: file.path.clone(),
                 hunk_idx: hi,
@@ -991,7 +991,7 @@ pub fn render_diff_doc(
                     DiffLineKind::Context => (" ", "", ""),
                 };
                 // Reserve 13 cols for `old4 new4 ± ` gutter.
-                let code_w = width.saturating_sub(13).max(12);
+                let code_w = width.saturating_sub(13).max(8);
                 let wrapped_code = wrap_plain_code(&dl.text, code_w);
                 let (side, line_no) = dl.comment_anchor().unwrap_or((DiffSide::Right, 1));
 
@@ -1003,9 +1003,13 @@ pub fn render_diff_doc(
                     };
                     let body_line = format!("{row_bg}{gutter}{seg}{RST}");
                     let padded = if row_bg.is_empty() {
-                        body_line
+                        if styled_width(&body_line) > width {
+                            fit_ansi(&body_line, width, "")
+                        } else {
+                            body_line
+                        }
                     } else {
-                        format!("{}{RST}", pad_ansi(&body_line, width, row_bg))
+                        fit_ansi(&body_line, width, row_bg)
                     };
                     out.lines.push(padded);
                     out.row_meta.push(DiffRowMeta::CodeLine {
@@ -1141,6 +1145,12 @@ fn render_thread_box(
     } else {
         format!(" Review thread ({range_lbl}){badge_str} ")
     };
+    let max_top_lbl = box_w.saturating_sub(4);
+    let top_lbl = if styled_width(&top_lbl) > max_top_lbl {
+        fit_ansi(&top_lbl, max_top_lbl, "")
+    } else {
+        top_lbl
+    };
     let top_fill = box_w.saturating_sub(3 + styled_width(&top_lbl));
     out.lines.push(format!(
         "  {border_c}╭─{BOLD}{top_lbl}{RST}{border_c}{}╮{RST}",
@@ -1159,14 +1169,14 @@ fn render_thread_box(
         let ts = rel_time(&c.created_at, now_unix);
         let hdr = format!("{BOLD}{C_CYAN}@{}{RST}  {C_MUTED}{ts}{RST}", c.author);
         for seg in wrap_ansi_line(&hdr, inner_w) {
-            let p = pad_ansi(&seg, inner_w, "");
+            let p = fit_ansi(&seg, inner_w, "");
             out.lines
                 .push(format!("  {border_c}│ {RST}{p}{border_c} │{RST}"));
             out.row_meta.push(meta.clone());
         }
         for raw_ln in c.body.replace("\r\n", "\n").lines() {
             for seg in wrap_ansi_line(raw_ln, inner_w) {
-                let p = pad_ansi(&seg, inner_w, "");
+                let p = fit_ansi(&seg, inner_w, "");
                 out.lines
                     .push(format!("  {border_c}│ {RST}{p}{border_c} │{RST}"));
                 out.row_meta.push(meta.clone());
@@ -1188,7 +1198,7 @@ fn render_thread_box(
             pill("PENDING REPLY", Some("#ebcb8b"), (235, 203, 139))
         );
         for seg in wrap_ansi_line(&hdr, inner_w) {
-            let p = pad_ansi(&seg, inner_w, "");
+            let p = fit_ansi(&seg, inner_w, "");
             out.lines
                 .push(format!("  {C_YELLOW}│ {RST}{p}{C_YELLOW} │{RST}"));
             out.row_meta
@@ -1196,7 +1206,7 @@ fn render_thread_box(
         }
         for raw_ln in rep.body.replace("\r\n", "\n").lines() {
             for seg in wrap_ansi_line(raw_ln, inner_w) {
-                let p = pad_ansi(&seg, inner_w, "");
+                let p = fit_ansi(&seg, inner_w, "");
                 out.lines
                     .push(format!("  {C_YELLOW}│ {RST}{p}{C_YELLOW} │{RST}"));
                 out.row_meta
@@ -1225,7 +1235,13 @@ fn render_pending_draft_box(out: &mut RenderedDiff, draft: &PendingComment, widt
 
     let badge = pill("PENDING", Some("#ebcb8b"), (235, 203, 139));
     let loc = draft.location_label();
-    let top_lbl = format!(" {badge} {C_H2}{loc}{RST} ");
+    let raw_top = format!(" {badge} {C_H2}{loc}{RST} ");
+    let max_top = box_w.saturating_sub(4);
+    let top_lbl = if styled_width(&raw_top) > max_top {
+        fit_ansi(&raw_top, max_top, "")
+    } else {
+        raw_top
+    };
     let top_fill = box_w.saturating_sub(3 + styled_width(&top_lbl));
     out.lines.push(format!(
         "  {C_YELLOW}╭─{top_lbl}{C_YELLOW}{}╮{RST}",
@@ -1235,14 +1251,19 @@ fn render_pending_draft_box(out: &mut RenderedDiff, draft: &PendingComment, widt
 
     for raw_ln in draft.body.replace("\r\n", "\n").lines() {
         for seg in wrap_ansi_line(raw_ln, inner_w) {
-            let p = pad_ansi(&seg, inner_w, "");
+            let p = fit_ansi(&seg, inner_w, "");
             out.lines
                 .push(format!("  {C_YELLOW}│ {RST}{p}{C_YELLOW} │{RST}"));
             out.row_meta.push(meta.clone());
         }
     }
 
-    let hint = format!(" {ITALIC}c:edit  x:delete  R:submit review{RST} ");
+    let raw_hint = format!(" {ITALIC}c:edit  x:delete  R:submit review{RST} ");
+    let hint = if styled_width(&raw_hint) > max_top {
+        fit_ansi(&raw_hint, max_top, "")
+    } else {
+        raw_hint
+    };
     let bot_fill = box_w.saturating_sub(3 + styled_width(&hint));
     out.lines.push(format!(
         "  {C_YELLOW}╰─{DIM}{C_MUTED}{hint}{RST}{C_YELLOW}{}╯{RST}",

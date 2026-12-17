@@ -5,7 +5,7 @@
 
 use crate::ansi::{
     BOLD, C_BORDER, C_CODE_BG, C_CODE_INLINE, C_CYAN, C_GREEN, C_H1, C_H2, C_H3, C_MUTED,
-    C_QUOTE_BAR, DIM, ITALIC, RST, STRIKE, bg_rgb, fg_rgb, osc8, pad_ansi, strip_ansi,
+    C_QUOTE_BAR, DIM, ITALIC, RST, STRIKE, bg_rgb, fg_rgb, fit_ansi, osc8, pad_ansi, strip_ansi,
     styled_width, ul_dotted_rgb, wrap_ansi_line,
 };
 use crate::kitty::{CellMetrics, ImageDims, ImagePlacement, calc_cell_box};
@@ -276,8 +276,14 @@ impl<'a> MdState<'a> {
                 if !txt.trim().is_empty() {
                     match lvl {
                         HeadingLevel::H1 => {
-                            out.lines.push(format!("{}{C_H1}{txt}{RST}", self.indent));
-                            let bar_len = (styled_width(&txt) + 2).clamp(12, self.eff_w);
+                            let styled = format!("{C_H1}{txt}{RST}");
+                            let wrapped = wrap_ansi_line(&styled, self.eff_w);
+                            let max_line_w =
+                                wrapped.iter().map(|l| styled_width(l)).max().unwrap_or(0);
+                            for wl in wrapped {
+                                out.lines.push(format!("{}{wl}", self.indent));
+                            }
+                            let bar_len = (max_line_w + 2).clamp(12.min(self.eff_w), self.eff_w);
                             out.lines.push(format!(
                                 "{}{C_BORDER}{}{RST}",
                                 self.indent,
@@ -285,10 +291,28 @@ impl<'a> MdState<'a> {
                             ));
                         }
                         HeadingLevel::H2 => {
-                            out.lines.push(format!("{}{C_H2}▌ {txt}{RST}", self.indent));
+                            let styled = format!("{C_H2}{txt}{RST}");
+                            let w = self.eff_w.saturating_sub(2).max(8);
+                            for (i, wl) in wrap_ansi_line(&styled, w).into_iter().enumerate() {
+                                let pfx = if i == 0 {
+                                    format!("{C_H2}▌ {RST}")
+                                } else {
+                                    "  ".to_owned()
+                                };
+                                out.lines.push(format!("{}{pfx}{wl}", self.indent));
+                            }
                         }
                         _ => {
-                            out.lines.push(format!("{}{C_H3}▪ {txt}{RST}", self.indent));
+                            let styled = format!("{C_H3}{txt}{RST}");
+                            let w = self.eff_w.saturating_sub(2).max(8);
+                            for (i, wl) in wrap_ansi_line(&styled, w).into_iter().enumerate() {
+                                let pfx = if i == 0 {
+                                    format!("{C_H3}▪ {RST}")
+                                } else {
+                                    "  ".to_owned()
+                                };
+                                out.lines.push(format!("{}{pfx}{wl}", self.indent));
+                            }
                         }
                     }
                     out.lines.push(self.indent.to_owned());
@@ -510,11 +534,9 @@ impl<'a> MdState<'a> {
             }
         );
         let style = format!("{C_MUTED}{ITALIC}{}", ul_dotted_rgb(136, 146, 166));
-        out.lines.push(format!(
-            "{}{}",
-            self.indent,
-            osc8(url, &label, Some(&style))
-        ));
+        for wl in wrap_ansi_line(&osc8(url, &label, Some(&style)), self.eff_w) {
+            out.lines.push(format!("{}{wl}", self.indent));
+        }
 
         if !self.show_images {
             return;
@@ -541,16 +563,20 @@ impl<'a> MdState<'a> {
                 }
             }
             ImageSlot::Loading => {
-                out.lines.push(format!(
-                    "{}{C_MUTED}   (loading inline image…){RST}",
-                    self.indent
-                ));
+                for wl in wrap_ansi_line(
+                    &format!("{C_MUTED}   (loading inline image…){RST}"),
+                    self.eff_w,
+                ) {
+                    out.lines.push(format!("{}{wl}", self.indent));
+                }
             }
             ImageSlot::Failed => {
-                out.lines.push(format!(
-                    "{}{C_MUTED}   (image preview unavailable — Cmd+click link above){RST}",
-                    self.indent
-                ));
+                for wl in wrap_ansi_line(
+                    &format!("{C_MUTED}   (image preview unavailable — Cmd+click link above){RST}"),
+                    self.eff_w,
+                ) {
+                    out.lines.push(format!("{}{wl}", self.indent));
+                }
             }
         }
     }
@@ -662,12 +688,20 @@ pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
         }
     }
 
-    let avail = width.saturating_sub(ncols * 3 + 1).max(ncols * 6);
+    let border_overhead = ncols * 3 + 1;
+    let avail = width.saturating_sub(border_overhead).max(ncols * 2);
+    let min_col = if avail >= ncols * 6 {
+        6
+    } else if avail >= ncols * 4 {
+        4
+    } else {
+        2
+    };
     let total: usize = nat_widths.iter().sum();
     let mut col_widths = if total > avail {
         let mut ws: Vec<usize> = nat_widths
             .iter()
-            .map(|&w| (w * avail / total).max(6))
+            .map(|&w| (w * avail / total.max(1)).max(min_col))
             .collect();
         let sum: usize = ws.iter().sum();
         if sum < avail {
@@ -677,8 +711,8 @@ pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
         } else if sum > avail {
             let mut excess = sum - avail;
             for w in &mut ws {
-                if *w > 6 && excess > 0 {
-                    let take = (*w - 6).min(excess);
+                if *w > min_col && excess > 0 {
+                    let take = (*w - min_col).min(excess);
                     *w -= take;
                     excess -= take;
                 }
@@ -689,12 +723,20 @@ pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
         nat_widths
     };
     for w in &mut col_widths {
-        *w = (*w).max(4);
+        *w = (*w).max(min_col.min(4));
     }
+
+    let clamp_row = |line: String| -> String {
+        if styled_width(&line) > width {
+            fit_ansi(&line, width, "")
+        } else {
+            line
+        }
+    };
 
     let border = |l: &str, m: &str, r: &str| {
         let segs: Vec<String> = col_widths.iter().map(|&w| "─".repeat(w + 2)).collect();
-        format!("{C_BORDER}{l}{}{r}{RST}", segs.join(m))
+        clamp_row(format!("{C_BORDER}{l}{}{r}{RST}", segs.join(m)))
     };
 
     let mut out = vec![border("╭", "┬", "╮")];
@@ -723,18 +765,17 @@ pub fn render_table(rows: &[Vec<String>], width: usize) -> Vec<String> {
                 } else {
                     raw_cell.to_owned()
                 };
-                let padded = pad_ansi(
+                let fitted = fit_ansi(
                     &format!("{row_bg} {cell_line} "),
                     col_widths[c] + 2,
                     &row_bg,
                 );
-                line.push_str(&padded);
-                line.push_str(RST);
+                line.push_str(&fitted);
                 line.push_str(C_BORDER);
                 line.push('│');
                 line.push_str(RST);
             }
-            out.push(line);
+            out.push(clamp_row(line));
         }
         if ri == 0 {
             out.push(border("├", "┼", "┤"));

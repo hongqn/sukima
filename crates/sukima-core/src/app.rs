@@ -195,6 +195,7 @@ pub struct AppState {
     rendered_cache: [Option<RenderedDoc>; 3],
     rendered_diff: Option<RenderedDiff>,
     had_placed_images: bool,
+    needs_clear: bool,
 }
 
 impl AppState {
@@ -269,6 +270,7 @@ impl AppState {
             rendered_cache: [None, None, None],
             rendered_diff: None,
             had_placed_images: false,
+            needs_clear: false,
         };
 
         let mut effects = app.start_initial_fetches();
@@ -297,13 +299,7 @@ impl AppState {
     pub fn handle(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
             AppEvent::Resize { cols, rows, cell } => {
-                self.cols = cols.max(30);
-                self.rows = rows.max(8);
-                self.cell = cell;
-                self.invalidate_render_cache();
-                if !self.search_query.is_empty() {
-                    self.recompute_search();
-                }
+                self.on_resize(cols, rows, cell);
                 Vec::new()
             }
             AppEvent::FetchCompleted {
@@ -1616,6 +1612,59 @@ impl AppState {
         self.rendered_diff = None;
     }
 
+    fn on_resize(&mut self, cols: u16, rows: u16, cell: CellMetrics) {
+        let new_cols = cols.max(30);
+        let new_rows = rows.max(8);
+        let tab = self.active_tab;
+        let tab_idx = tab.index();
+
+        // Capture semantic reading position before reflowing at the new width.
+        let diff_anchor = if self.is_structured_diff_active() {
+            self.rendered_diff
+                .as_ref()
+                .and_then(|rd| rd.row_meta.get(self.diff_cursor))
+                .cloned()
+        } else {
+            None
+        };
+        let old_scroll = self.scroll_pos[tab_idx];
+        let old_len = self.rendered_cache[tab_idx]
+            .as_ref()
+            .map_or(0, |d| d.lines.len());
+
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.cell = cell;
+        self.needs_clear = true;
+        self.diff_visual_anchor = None;
+        self.invalidate_render_cache();
+
+        // Re-anchor Diff cursor onto the exact same code line / thread / draft after reflow.
+        if let Some(anchor) = diff_anchor {
+            let new_row = self
+                .ensure_rendered_diff()
+                .row_meta
+                .iter()
+                .position(|m| same_diff_anchor(m, &anchor));
+            if let Some(r) = new_row {
+                self.move_diff_cursor_to(r);
+            } else {
+                self.move_diff_cursor_to(self.diff_cursor);
+            }
+        } else if old_scroll > 0 && old_len > 0 && self.cache[tab_idx].is_some() {
+            let new_len = self.ensure_rendered(tab).lines.len();
+            if new_len > 0 {
+                let mapped = old_scroll.saturating_mul(new_len) / old_len;
+                let max_top = new_len.saturating_sub(self.body_rows());
+                self.scroll_pos[tab_idx] = mapped.min(max_top);
+            }
+        }
+
+        if !self.search_query.is_empty() {
+            self.recompute_search();
+        }
+    }
+
     fn invalidate_diff_cache(&mut self) {
         self.rendered_cache[Tab::Diff.index()] = None;
         self.rendered_diff = None;
@@ -2173,28 +2222,38 @@ impl AppState {
         } else {
             ""
         };
+        let clear_screen = if self.needs_clear { "\x1b[2J" } else { "" };
+        self.needs_clear = false;
         let mut buf = String::with_capacity(cols * (body_rows + 4) * 2);
         buf.push_str(SYNC_BEGIN);
         buf.push_str("\x1b[?25l");
         buf.push_str(clear_imgs);
+        buf.push_str(clear_screen);
         buf.push_str("\x1b[H");
         self.had_placed_images = false;
 
         // Modern styled Top Header Bar
+        buf.push_str("\x1b[2K");
         buf.push_str(&header_styled);
         buf.push_str("\r\n");
 
         for row in 0..body_rows {
             buf.push_str("\x1b[2K");
             if let Some(ln) = final_rows.get(row) {
-                buf.push_str(ln);
-                buf.push_str(RST);
+                if styled_width(ln) > cols {
+                    buf.push_str(&fit_ansi(ln, cols, ""));
+                } else {
+                    buf.push_str(ln);
+                    buf.push_str(RST);
+                }
             }
             buf.push_str("\r\n");
         }
 
         // Modern styled Bottom Status Bar
+        buf.push_str("\x1b[2K");
         buf.push_str(&footer_styled);
+        buf.push_str("\x1b[J");
 
         // Place visible Kitty Graphics images
         if !is_loading
@@ -2251,6 +2310,45 @@ fn pr_code_or_state_changed(prev: Option<&TabPayload>, next: &TabPayload) -> boo
                 || a.is_draft != b.is_draft
                 || a.review_decision != b.review_decision
         }
+        _ => false,
+    }
+}
+
+fn same_diff_anchor(a: &DiffRowMeta, b: &DiffRowMeta) -> bool {
+    match (a, b) {
+        (
+            DiffRowMeta::CodeLine {
+                path: pa,
+                side: sa,
+                line: la,
+                ..
+            },
+            DiffRowMeta::CodeLine {
+                path: pb,
+                side: sb,
+                line: lb,
+                ..
+            },
+        ) => pa == pb && sa == sb && la == lb,
+        (DiffRowMeta::FileHeader { path: pa }, DiffRowMeta::FileHeader { path: pb }) => pa == pb,
+        (
+            DiffRowMeta::HunkHeader {
+                path: pa,
+                hunk_idx: ha,
+            },
+            DiffRowMeta::HunkHeader {
+                path: pb,
+                hunk_idx: hb,
+            },
+        ) => pa == pb && ha == hb,
+        (
+            DiffRowMeta::ReviewThread { thread_id: ta, .. },
+            DiffRowMeta::ReviewThread { thread_id: tb, .. },
+        ) => ta == tb,
+        (
+            DiffRowMeta::PendingDraft { draft_id: da },
+            DiffRowMeta::PendingDraft { draft_id: db },
+        ) => da == db,
         _ => false,
     }
 }
@@ -4192,5 +4290,135 @@ index 1111111..2222222 100644
         assert!(!app.search_mode);
         assert!(app.search_query.is_empty());
         assert_eq!(app.scroll_pos[Tab::Overview.index()], 0);
+    }
+
+    #[test]
+    fn resize_reflows_markdown_and_preserves_diff_cursor_anchor() {
+        use crate::diff::{DiffSide, parse_unified_diff};
+        use crate::model::{MarkdownDoc, parse_diff_files};
+
+        // 1. Markdown reflow across 110 -> 44 -> 110 cols: every line stays <= cols & clears cleanly.
+        let t_md = Target::parse("/tmp/spec.md", "");
+        let (mut app, _) = AppState::new(
+            t_md,
+            Config::default(),
+            vec![],
+            110,
+            24,
+            CellMetrics::default(),
+            0,
+        );
+        let md_body = "# A Very Long Heading That Must Reflow Cleanly When Terminal Width Shrinks\n\n\
+                       ## Another Subheading Exceeding Narrow Pane Columns For Sure\n\n\
+                       | Column Alpha | Column Beta | Column Gamma | Column Delta |\n\
+                       | --- | --- | --- | --- |\n\
+                       | value one long | value two long | value three | value four |\n";
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Markdown(Box::new(MarkdownDoc {
+                title: "spec.md".into(),
+                subtitle: "/tmp/spec.md".into(),
+                url: "file:///tmp/spec.md".into(),
+                base_dir: "/tmp".into(),
+                content: md_body.into(),
+            }))),
+        });
+        let wide_lines = app.ensure_rendered(Tab::Overview).lines.len();
+        let _ = app.handle(AppEvent::Resize {
+            cols: 44,
+            rows: 24,
+            cell: CellMetrics::default(),
+        });
+        let narrow_doc = app.ensure_rendered(Tab::Overview).clone();
+        assert!(narrow_doc.lines.len() > wide_lines);
+        for ln in &narrow_doc.lines {
+            assert!(
+                styled_width(ln) <= 44,
+                "line overflowed 44 cols ({}): {:?}",
+                styled_width(ln),
+                strip_ansi(ln)
+            );
+        }
+        let frame = app.render_frame(|_| None);
+        assert!(frame.contains("\x1b[2J"));
+
+        // 2. PR Diff resize preserves exact semantic `(path, side, line)` cursor anchor.
+        let raw_diff = "\
+diff --git a/src/long.rs b/src/long.rs
+index 1111111..2222222 100644
+--- a/src/long.rs
++++ b/src/long.rs
+@@ -1,3 +1,4 @@ pub fn very_long_function_signature_that_must_not_overflow_narrow_terminal_widths(alpha: usize, beta: usize) {
+     let long_wrapped_statement = alpha.saturating_add(beta).saturating_mul(1234567890);
++    let target_line = long_wrapped_statement + 42;
+     println!(\"{target_line}\");
+ }
+";
+        let t_pr = Target::parse("https://github.com/acme/api/pull/7", "");
+        let (mut pr_app, _) = AppState::new(
+            t_pr,
+            Config::default(),
+            vec![],
+            120,
+            24,
+            CellMetrics::default(),
+            0,
+        );
+        let _ = pr_app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Diff,
+            result: Ok(TabPayload::Diff {
+                rendered: raw_diff.into(),
+                files: parse_diff_files(raw_diff),
+                parsed_files: parse_unified_diff(raw_diff),
+                head_sha: "abc".into(),
+                threads: vec![],
+            }),
+        });
+        let _ = pr_app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+        let r_target = pr_app
+            .ensure_rendered_diff()
+            .row_meta
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    DiffRowMeta::CodeLine {
+                        side: DiffSide::Right,
+                        line: 2,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        pr_app.move_diff_cursor_to(r_target);
+
+        // Shrink 120 -> 42 cols (previous line wraps into multiple rows!) -> cursor stays on RIGHT line 2!
+        let _ = pr_app.handle(AppEvent::Resize {
+            cols: 42,
+            rows: 24,
+            cell: CellMetrics::default(),
+        });
+        let cur = pr_app.diff_cursor;
+        let meta = pr_app.ensure_rendered_diff().row_meta[cur].clone();
+        assert!(matches!(
+            meta,
+            DiffRowMeta::CodeLine {
+                side: DiffSide::Right,
+                line: 2,
+                ..
+            }
+        ));
+        for ln in &pr_app.ensure_rendered_diff().lines {
+            assert!(
+                styled_width(ln) <= 40,
+                "diff line overflowed 40 content cols ({}): {:?}",
+                styled_width(ln),
+                strip_ansi(ln)
+            );
+        }
     }
 }
