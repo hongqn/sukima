@@ -23,6 +23,8 @@ pub enum KeyEvent {
     CtrlC,
     CtrlD,
     CtrlK,
+    CtrlN,
+    CtrlP,
     CtrlU,
     CtrlW,
 }
@@ -125,6 +127,14 @@ impl InputParser {
             0x0b => {
                 self.buf.remove(0);
                 return PopResult::Event(InputEvent::Key(KeyEvent::CtrlK));
+            }
+            0x0e => {
+                self.buf.remove(0);
+                return PopResult::Event(InputEvent::Key(KeyEvent::CtrlN));
+            }
+            0x10 => {
+                self.buf.remove(0);
+                return PopResult::Event(InputEvent::Key(KeyEvent::CtrlP));
             }
             0x15 => {
                 self.buf.remove(0);

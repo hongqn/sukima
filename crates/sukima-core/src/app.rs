@@ -7,8 +7,8 @@
 //! the active view.
 
 use crate::ansi::{
-    BOLD, C_BORDER, C_CYAN, C_GREEN, C_H3, C_MUTED, C_RED, C_YELLOW, DIM, RST, bg_rgb, clip_plain,
-    fg_rgb, highlight_ansi_line, pad_ansi, pill, slice_plain_cols, strip_ansi, visible_width,
+    BOLD, C_BORDER, C_CYAN, C_GREEN, C_H3, C_MUTED, C_PURPLE, C_RED, C_YELLOW, DIM, RST, bg_rgb,
+    fg_rgb, fit_ansi, highlight_ansi_line, pill, slice_plain_cols, strip_ansi, styled_width,
     wrap_ansi_line,
 };
 use crate::config::Config;
@@ -175,9 +175,11 @@ pub struct AppState {
     pub search_query: String,
     pub search_matches: Vec<usize>,
     pub search_match_pos: Option<usize>,
+    search_origin_scroll: usize,
 
     pub goto_mode: bool,
     pub goto_input: String,
+    goto_selected: Option<usize>,
     cwd_github_repo: Option<(String, String)>,
 
     pub overlay: Option<Overlay>,
@@ -251,8 +253,10 @@ impl AppState {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_match_pos: None,
+            search_origin_scroll: 0,
             goto_mode: false,
             goto_input: String::new(),
+            goto_selected: None,
             cwd_github_repo: None,
             overlay: None,
             status_msg: String::new(),
@@ -824,8 +828,10 @@ impl AppState {
                     vec![Effect::CopyClipboard(copy)]
                 }
                 KeyEvent::Char('/') => {
+                    self.search_origin_scroll = self.scroll_pos[self.active_tab.index()];
                     self.search_mode = true;
                     self.search_input.clear();
+                    self.status_msg.clear();
                     Vec::new()
                 }
                 KeyEvent::Char('n') => {
@@ -924,6 +930,7 @@ impl AppState {
                 KeyEvent::Char('O' | ':') | KeyEvent::CtrlK => {
                     self.goto_mode = true;
                     self.goto_input.clear();
+                    self.goto_selected = None;
                     self.status_msg.clear();
                     Vec::new()
                 }
@@ -951,91 +958,252 @@ impl AppState {
     }
 
     fn on_goto_input(&mut self, ev: InputEvent) -> Vec<Effect> {
-        if let InputEvent::Key(key) = ev {
-            match key {
+        let cands = self.goto_candidates();
+        match ev {
+            InputEvent::WheelDown(_) | InputEvent::Key(KeyEvent::Down | KeyEvent::CtrlN) => {
+                if !cands.is_empty() {
+                    self.goto_selected = Some(match self.goto_selected {
+                        None => 0,
+                        Some(i) => (i + 1) % cands.len(),
+                    });
+                }
+                return Vec::new();
+            }
+            InputEvent::WheelUp(_) | InputEvent::Key(KeyEvent::Up | KeyEvent::CtrlP) => {
+                if !cands.is_empty() {
+                    self.goto_selected = Some(match self.goto_selected {
+                        None => cands.len() - 1,
+                        Some(i) => (i + cands.len() - 1) % cands.len(),
+                    });
+                }
+                return Vec::new();
+            }
+            InputEvent::Key(key) => match key {
                 KeyEvent::Esc | KeyEvent::CtrlC => {
                     self.goto_mode = false;
                     self.goto_input.clear();
+                    self.goto_selected = None;
+                }
+                KeyEvent::Tab => {
+                    let pick = self.goto_selected.unwrap_or(0);
+                    if let Some(c) = cands.get(pick) {
+                        self.goto_input = c.display_id.clone();
+                        self.goto_selected = None;
+                    }
                 }
                 KeyEvent::Enter => {
                     self.goto_mode = false;
+                    let sel = self.goto_selected.take();
                     let raw = core::mem::take(&mut self.goto_input);
                     let trimmed = raw.trim();
+
+                    // 1. Explicit selection from the suggestion list takes priority.
+                    if let Some(idx) = sel
+                        && let Some(chosen) = cands.get(idx)
+                    {
+                        let next = Target::parse(&chosen.target, &self.target.linear_workspace);
+                        if next.canonical_id() == self.target.canonical_id() {
+                            self.status_msg = format!("Already viewing {}", self.target.title);
+                            return Vec::new();
+                        }
+                        return self.switch_to_target(next);
+                    }
+
                     if trimmed.is_empty() {
                         return Vec::new();
                     }
+
+                    // 2. Direct target resolution (`DEV-123`, `123`, `PR#42`, `README.md`, URL).
                     let cwd_ref = self
                         .cwd_github_repo
                         .as_ref()
                         .map(|(o, r)| (o.as_str(), r.as_str()));
-                    let Some(next) = Target::resolve_jump_with_repo(trimmed, &self.target, cwd_ref)
-                    else {
-                        self.status_msg = "Invalid target (try DEV-123, #42, or URL)".to_owned();
-                        return Vec::new();
-                    };
-                    if next.canonical_id() == self.target.canonical_id() {
-                        self.status_msg = format!("Already viewing {}", self.target.title);
-                        return Vec::new();
+                    if let Some(next) =
+                        Target::resolve_jump_with_repo(trimmed, &self.target, cwd_ref)
+                    {
+                        if next.canonical_id() == self.target.canonical_id() {
+                            self.status_msg = format!("Already viewing {}", self.target.title);
+                            return Vec::new();
+                        }
+                        return self.switch_to_target(next);
                     }
-                    return self.switch_to_target(next);
+
+                    // 3. Fuzzy fallback: if the user typed a keyword matching a linked/recent item, jump!
+                    if let Some(top_cand) = cands.first() {
+                        let next = Target::parse(&top_cand.target, &self.target.linear_workspace);
+                        if next.canonical_id() != self.target.canonical_id() {
+                            return self.switch_to_target(next);
+                        }
+                    }
+
+                    self.status_msg = "Invalid target (try DEV-123, #42, or URL)".to_owned();
+                    return Vec::new();
                 }
                 KeyEvent::Backspace => {
                     self.goto_input.pop();
+                    self.goto_selected = None;
                 }
                 KeyEvent::CtrlU => {
                     self.goto_input.clear();
+                    self.goto_selected = None;
                 }
                 KeyEvent::CtrlW => {
                     pop_word(&mut self.goto_input);
+                    self.goto_selected = None;
                 }
                 KeyEvent::Char(ch) if ch >= ' ' => {
                     self.goto_input.push(ch);
+                    self.goto_selected = None;
                 }
                 _ => {}
-            }
+            },
+            _ => {}
         }
         Vec::new()
     }
 
+    fn goto_candidates(&self) -> Vec<GotoCandidate> {
+        let mut out: Vec<GotoCandidate> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        seen.insert(self.target.canonical_id());
+
+        // 1. Linked items from current page (PRs, blockers, sub-issues, parent, relative .md)
+        if let Some(payload) = &self.cache[self.active_tab.index()] {
+            for item in extract_linked_items(payload, &self.target, &self.ignored_prefixes) {
+                let parsed = Target::parse(&item.target, &self.target.linear_workspace);
+                let canon = parsed.canonical_id();
+                if seen.insert(canon) {
+                    out.push(GotoCandidate {
+                        tag: item.tag,
+                        label: item.label,
+                        display_id: parsed.title,
+                        target: item.target,
+                    });
+                }
+            }
+        }
+
+        // 2. Recent history (in-memory first, then persisted)
+        for frame in self.history.iter().rev() {
+            let canon = frame.target.canonical_id();
+            if seen.insert(canon) {
+                let target_str = if frame.target.url.is_empty() {
+                    frame.target.raw.clone()
+                } else {
+                    frame.target.url.clone()
+                };
+                out.push(GotoCandidate {
+                    tag: "Recent".to_owned(),
+                    label: frame.target.title.clone(),
+                    display_id: frame.target.title.clone(),
+                    target: target_str,
+                });
+            }
+        }
+        for entry in self.persisted_history.iter().rev() {
+            if seen.insert(entry.canonical.clone()) {
+                let parsed = Target::parse(&entry.raw, &entry.ws);
+                out.push(GotoCandidate {
+                    tag: "Recent".to_owned(),
+                    label: parsed.title.clone(),
+                    display_id: parsed.title,
+                    target: entry.raw.clone(),
+                });
+            }
+        }
+
+        let q = self.goto_input.trim();
+        if q.is_empty() {
+            out.truncate(10);
+            return out;
+        }
+        let mut scored: Vec<(usize, GotoCandidate)> = out
+            .into_iter()
+            .filter_map(|c| {
+                let hay = format!("{} {} {} {}", c.tag, c.label, c.display_id, c.target);
+                fuzzy_score(&hay, q).map(|sc| (sc, c))
+            })
+            .collect();
+        scored.sort_by_key(|b| std::cmp::Reverse(b.0));
+        scored.into_iter().take(8).map(|(_, c)| c).collect()
+    }
+
     fn on_search_input(&mut self, ev: InputEvent) -> Vec<Effect> {
-        if let InputEvent::Key(key) = ev {
-            match key {
+        let mut edited = false;
+        match ev {
+            InputEvent::Key(key) => match key {
                 KeyEvent::Esc | KeyEvent::CtrlC => {
                     self.search_mode = false;
                     self.search_input.clear();
+                    self.search_query.clear();
+                    self.search_matches.clear();
+                    self.search_match_pos = None;
+                    self.scroll_pos[self.active_tab.index()] = self.search_origin_scroll;
+                    self.status_msg.clear();
+                    return Vec::new();
                 }
                 KeyEvent::Enter => {
                     self.search_mode = false;
                     self.search_query = self.search_input.trim().to_owned();
                     self.recompute_search();
-                    if !self.search_matches.is_empty() {
-                        let cur = self.scroll_pos[self.active_tab.index()];
-                        let pos = self
-                            .search_matches
-                            .iter()
-                            .position(|&ln| ln >= cur)
-                            .unwrap_or(0);
-                        self.search_match_pos = Some(pos);
-                        self.scroll_pos[self.active_tab.index()] =
-                            self.search_matches[pos].saturating_sub(1);
-                        self.status_msg.clear();
-                    } else if !self.search_query.is_empty() {
+                    if self.search_matches.is_empty() && !self.search_query.is_empty() {
                         self.status_msg = "No matches".to_owned();
+                    } else {
+                        self.status_msg.clear();
                     }
+                    return Vec::new();
+                }
+                KeyEvent::Down | KeyEvent::CtrlN | KeyEvent::Tab => {
+                    self.jump_search(true);
+                    return Vec::new();
+                }
+                KeyEvent::Up | KeyEvent::CtrlP => {
+                    self.jump_search(false);
+                    return Vec::new();
                 }
                 KeyEvent::Backspace => {
                     self.search_input.pop();
+                    edited = true;
                 }
                 KeyEvent::CtrlU => {
                     self.search_input.clear();
+                    edited = true;
                 }
                 KeyEvent::CtrlW => {
                     pop_word(&mut self.search_input);
+                    edited = true;
                 }
                 KeyEvent::Char(ch) if ch >= ' ' => {
                     self.search_input.push(ch);
+                    edited = true;
                 }
                 _ => {}
+            },
+            InputEvent::WheelDown(_) => self.jump_search(true),
+            InputEvent::WheelUp(_) => self.jump_search(false),
+            InputEvent::Click { .. } => {}
+        }
+
+        if edited {
+            self.search_query = self.search_input.trim().to_owned();
+            self.recompute_search();
+            if self.search_query.is_empty() {
+                self.scroll_pos[self.active_tab.index()] = self.search_origin_scroll;
+                self.search_match_pos = None;
+            } else if !self.search_matches.is_empty() {
+                let origin = self.search_origin_scroll;
+                let pos = self
+                    .search_matches
+                    .iter()
+                    .position(|&ln| ln >= origin)
+                    .unwrap_or(0);
+                self.search_match_pos = Some(pos);
+                let target_ln = self.search_matches[pos];
+                if self.is_structured_diff_active() {
+                    self.move_diff_cursor_to(target_ln);
+                } else {
+                    self.scroll_pos[self.active_tab.index()] = target_ln.saturating_sub(1);
+                }
             }
         }
         Vec::new()
@@ -1353,6 +1521,7 @@ impl AppState {
         self.search_match_pos = None;
         self.goto_mode = false;
         self.goto_input.clear();
+        self.goto_selected = None;
         self.overlay = None;
         self.status_msg.clear();
 
@@ -1390,6 +1559,9 @@ impl AppState {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_match_pos = None;
+        self.goto_mode = false;
+        self.goto_input.clear();
+        self.goto_selected = None;
         self.status_msg = format!("Back to {}", self.target.title);
 
         let mut effects = self.start_initial_fetches();
@@ -1786,72 +1958,16 @@ impl AppState {
 
         let is_loading = self.loading[tab_idx] && self.cache[tab_idx].is_none();
         let diff_cursor_active = self.is_structured_diff_active();
+        let modal_open = self.goto_mode || self.overlay.is_some();
 
-        let (lines, top, pct, placements, hidden_count) = if matches!(
-            self.overlay,
-            Some(Overlay::Help { .. } | Overlay::Review { .. })
-        ) {
-            // Keep the underlying page visible (dimmed) behind floating Help / Review modals.
-            let (bg_lines, bg_top, hidden_count) = if is_loading {
-                (
-                    vec![
-                        String::new(),
-                        format!(
-                            "  {C_CYAN}Loading {} ({})…{RST}",
-                            self.target.title,
-                            tab.label()
-                        ),
-                    ],
-                    0usize,
-                    0usize,
-                )
-            } else {
-                let doc = self.ensure_rendered(tab).clone();
-                let max_top = doc.lines.len().saturating_sub(body_rows);
-                let t = self.scroll_pos[tab_idx].min(max_top);
-                self.scroll_pos[tab_idx] = t;
-                (doc.lines, t, doc.hidden_count)
-            };
-            match &mut self.overlay {
-                Some(Overlay::Help { scroll }) => {
-                    let (modal_frame, pct) =
-                        compose_help_modal(&bg_lines, bg_top, cols, body_rows, scroll);
-                    (modal_frame, 0usize, pct, Vec::new(), hidden_count)
-                }
-                Some(Overlay::Review { idx }) => {
-                    let (modal_frame, pct) = compose_review_modal(
-                        &bg_lines,
-                        bg_top,
-                        cols,
-                        body_rows,
-                        &self.pending_review,
-                        *idx,
-                        &self.status_msg,
-                    );
-                    (modal_frame, 0usize, pct, Vec::new(), hidden_count)
-                }
-                _ => unreachable!(),
-            }
-        } else if let Some(ov) = &mut self.overlay {
-            let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
-            let sel_line = sel_idx + 2;
-            let top = if sel_line >= body_rows {
-                (sel_line + 3).saturating_sub(body_rows)
-            } else {
-                0
-            };
-            let pct = if total > 0 {
-                format!("{}/{total}", sel_idx + 1)
-            } else {
-                String::new()
-            };
-            (ov_lines, top, pct, Vec::new(), 0usize)
-        } else if is_loading {
+        // Prepare underlying document lines first so every modal (Command Palette,
+        // Live Search bar, Links, DiffFiles, Review, Help) composites seamlessly over it.
+        let (doc_lines, doc_top, doc_pct, doc_placements, hidden_count) = if is_loading {
             (
                 vec![
                     String::new(),
                     format!(
-                        "  {C_CYAN}Loading {} ({})…{RST}",
+                        "  {C_CYAN}◌ Loading {} ({})…{RST}",
                         self.target.title,
                         tab.label()
                     ),
@@ -1892,164 +2008,164 @@ impl AppState {
             (doc.lines, top, pct, doc.placements, doc.hidden_count)
         };
 
-        let back_hint = if self.history.is_empty() {
-            String::new()
+        // Pre-format visible document rows (including Diff cursor gutter and search highlights)
+        // so both normal rendering and live-search overlay share identical crisp rendering.
+        let visual_range = if diff_cursor_active {
+            self.diff_visual_anchor
+                .map(|a| (a.min(self.diff_cursor), a.max(self.diff_cursor)))
         } else {
-            format!(" [⌫:{}]", self.history.len())
+            None
         };
-        let header_text = if self.target.kind == TargetKind::GitHubPr {
-            let tabs_lbl: Vec<String> =
-                [("1", Tab::Overview), ("2", Tab::Diff), ("3", Tab::Checks)]
-                    .into_iter()
-                    .map(|(k, t)| {
-                        let mark = if self.loading[t.index()] && self.cache[t.index()].is_none() {
-                            "…"
-                        } else {
-                            ""
-                        };
-                        if t == tab {
-                            format!("[{k}:{}{mark}*]", t.label())
-                        } else {
-                            format!(" {k}:{}{mark} ", t.label())
-                        }
-                    })
-                    .collect();
-            let rev_badge = if self.pending_review.has_unsaved_work() {
-                let n = self.pending_review.comments.len();
-                if n > 0 {
-                    format!("  [R:Review {n}]")
+        let mut rendered_view: Vec<String> = Vec::with_capacity(body_rows);
+        for row in 0..body_rows {
+            let li = doc_top + row;
+            if let Some(ln) = doc_lines.get(li) {
+                let mut line_buf = String::new();
+                if !is_loading && !modal_open && diff_cursor_active {
+                    if li == self.diff_cursor {
+                        line_buf.push_str(&bg_rgb(67, 76, 94));
+                        line_buf.push_str(BOLD);
+                        line_buf.push_str(C_CYAN);
+                        line_buf.push_str("▸ ");
+                        line_buf.push_str(RST);
+                    } else if visual_range.is_some_and(|(lo, hi)| li >= lo && li <= hi) {
+                        line_buf.push_str(&bg_rgb(59, 66, 82));
+                        line_buf.push_str(BOLD);
+                        line_buf.push_str(C_YELLOW);
+                        line_buf.push_str("┃ ");
+                        line_buf.push_str(RST);
+                    } else {
+                        line_buf.push_str("  ");
+                    }
+                }
+                if !is_loading && !modal_open && !self.search_query.is_empty() {
+                    line_buf.push_str(&highlight_ansi_line(ln, &self.search_query));
                 } else {
-                    "  [R:Review*]".to_owned()
+                    line_buf.push_str(ln);
                 }
+                rendered_view.push(line_buf);
             } else {
-                String::new()
-            };
-            let res_hint = if tab == Tab::Diff && hidden_count > 0 {
-                format!(
-                    "  [t:{} {hidden_count}]",
-                    if self.hide_collapsed {
-                        "hidden"
-                    } else {
-                        "shown"
-                    }
-                )
-            } else {
-                String::new()
-            };
-            format!(
-                " {}{back_hint}   {}{rev_badge}{res_hint}",
-                self.target.title,
-                tabs_lbl.join(" ")
-            )
-        } else {
-            let col_hint = if hidden_count > 0 {
-                format!(
-                    "  [t:{} {hidden_count}]",
-                    if self.hide_collapsed {
-                        "hidden"
-                    } else {
-                        "shown"
-                    }
-                )
-            } else {
-                String::new()
-            };
-            format!(" {}{back_hint}{col_hint}", self.target.title)
-        };
+                rendered_view.push(String::new());
+            }
+        }
 
-        let footer_text = if self.goto_mode {
-            if self.goto_input.is_empty() {
-                match self.target.kind {
-                    TargetKind::LinearIssue => {
-                        let team = self.target.linear_team_prefix().unwrap_or("DEV");
-                        format!(" Goto: █   ({team}-123, 123, URL · Enter:Go  Esc:Cancel)")
-                    }
-                    TargetKind::GitHubPr => {
-                        " Goto: █   (#42, issue#42, DEV-123, URL · Enter:Go  Esc:Cancel)".to_owned()
-                    }
-                    TargetKind::GitHubIssue => {
-                        " Goto: █   (#42, pr#42, DEV-123, URL · Enter:Go  Esc:Cancel)".to_owned()
-                    }
-                    TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
-                        " Goto: █   (README.md, DEV-123, PR#42, URL · Enter:Go  Esc:Cancel)"
-                            .to_owned()
-                    }
-                    TargetKind::Unknown => {
-                        " Goto: █   (DEV-123, owner/repo#42, URL · Enter:Go  Esc:Cancel)".to_owned()
-                    }
-                }
+        // Composite floating modal or live search pill if active.
+        let (final_rows, pct, placements) = if self.goto_mode {
+            let cands = self.goto_candidates();
+            let cwd_ref = self
+                .cwd_github_repo
+                .as_ref()
+                .map(|(o, r)| (o.as_str(), r.as_str()));
+            let preview_target = if self.goto_input.trim().is_empty() {
+                None
             } else {
-                format!(" Goto: {}█   (Enter:Go  Esc:Cancel)", self.goto_input)
+                Target::resolve_jump_with_repo(self.goto_input.trim(), &self.target, cwd_ref)
+            };
+            let (modal_rows, modal_pct) = compose_goto_palette(
+                &doc_lines,
+                doc_top,
+                cols,
+                body_rows,
+                &self.target,
+                &self.goto_input,
+                self.goto_selected,
+                preview_target.as_ref(),
+                &cands,
+            );
+            (modal_rows, modal_pct, Vec::new())
+        } else if self.overlay.is_some() {
+            // Collect per-file thread/draft counts if DiffFiles modal is open.
+            let (file_threads, file_drafts) =
+                if matches!(self.overlay, Some(Overlay::DiffFiles { .. })) {
+                    self.diff_file_review_counts()
+                } else {
+                    (BTreeMap::new(), BTreeMap::new())
+                };
+            match &mut self.overlay {
+                Some(Overlay::Help { scroll }) => {
+                    let (modal_rows, modal_pct) =
+                        compose_help_modal(&doc_lines, doc_top, cols, body_rows, scroll);
+                    (modal_rows, modal_pct, Vec::new())
+                }
+                Some(Overlay::Review { idx }) => {
+                    let (modal_rows, modal_pct) = compose_review_modal(
+                        &doc_lines,
+                        doc_top,
+                        cols,
+                        body_rows,
+                        &self.pending_review,
+                        *idx,
+                        &self.status_msg,
+                    );
+                    (modal_rows, modal_pct, Vec::new())
+                }
+                Some(Overlay::Links { items, idx }) => {
+                    let (modal_rows, modal_pct) =
+                        compose_links_modal(&doc_lines, doc_top, cols, body_rows, items, *idx);
+                    (modal_rows, modal_pct, Vec::new())
+                }
+                Some(Overlay::DiffFiles { items, idx }) => {
+                    let (modal_rows, modal_pct) = compose_diff_files_modal(
+                        &doc_lines,
+                        doc_top,
+                        cols,
+                        body_rows,
+                        items,
+                        *idx,
+                        &file_threads,
+                        &file_drafts,
+                    );
+                    (modal_rows, modal_pct, Vec::new())
+                }
+                None => unreachable!(),
             }
         } else if self.search_mode {
-            format!(" /{}█   (Enter:Search  Esc:Cancel)", self.search_input)
-        } else if let Some(ov) = &self.overlay {
-            match ov {
-                Overlay::Help { .. } => {
-                    let left = " j/k/Space:Scroll  ?/Esc/q:Close";
-                    let right = format!(" {pct} ");
-                    let gap = cols
-                        .saturating_sub(visible_width(left) + visible_width(&right))
-                        .max(1);
-                    format!("{left}{}{right}", " ".repeat(gap))
-                }
-                Overlay::Links { .. } => {
-                    " j/k:Select  Enter:Open  o:Browser  Esc/q:Cancel".to_owned()
-                }
-                Overlay::DiffFiles { .. } => " j/k:Select  Enter:Jump  Esc/q:Cancel".to_owned(),
-                Overlay::Review { .. } => {
-                    " j/k:Nav  1/2/3/h/l:Verdict  e:Edit  d:Del  S:Submit  D:Discard  Esc:Close"
-                        .to_owned()
-                }
-            }
-        } else {
-            let left = match self.target.kind {
-                TargetKind::GitHubPr if diff_cursor_active => {
-                    if self.diff_visual_anchor.is_some() {
-                        " VISUAL: j/k:Extend  c:Comment range  Esc/V:Cancel"
-                    } else {
-                        " j/k:Line c:Inline/Reply V:Range x:Del R:Review f:Files [/]:Thread t:Res ?:Help"
-                    }
-                }
-                TargetKind::GitHubPr => {
-                    " 1:View 2:Diff 3:Chk R:Review f:Files /:Find l:Links O:Go c:Cmt o:Web ?:Help"
-                }
-                TargetKind::LinearIssue => {
-                    " [/]:Cmt t:Fold /:Find l:Links O:Go c:Cmt i:Img m:Mouse o:Web ?:Help q:Quit"
-                }
-                TargetKind::MarkdownFile => {
-                    " /:Find l:Links O:Go e:Edit y:Copy i:Img m:Mouse o:Open ?:Help q:Quit"
-                }
-                TargetKind::GitHubMarkdown => {
-                    " /:Find l:Links O:Go y:Copy i:Img m:Mouse o:Web ?:Help q:Quit"
-                }
-                _ => " [/]:Cmt /:Find l:Links O:Go c:Cmt y:Copy i:Img o:Web ?:Help q:Quit",
+            let match_badge = if self.search_query.is_empty() {
+                String::new()
+            } else if self.search_matches.is_empty() {
+                "0/0".to_owned()
+            } else {
+                let pos = self.search_match_pos.map_or(1, |p| p + 1);
+                format!("{pos}/{}", self.search_matches.len())
             };
-            let mut hints = Vec::new();
-            if !self.search_query.is_empty() {
-                if self.search_matches.is_empty() {
-                    hints.push(format!("/{} [0/0]", self.search_query));
-                } else {
-                    let pos = self.search_match_pos.map_or(1, |p| p + 1);
-                    hints.push(format!(
-                        "/{} [{pos}/{}]",
-                        self.search_query,
-                        self.search_matches.len()
-                    ));
-                }
-            }
-            if !self.status_msg.is_empty() {
-                hints.push(self.status_msg.clone());
-            }
-            if !pct.is_empty() {
-                hints.push(pct);
-            }
-            let right = format!(" {} ", hints.join("  "));
-            let gap = cols
-                .saturating_sub(visible_width(left) + visible_width(&right))
-                .max(1);
-            format!("{left}{}{right}", " ".repeat(gap))
+            let overlaid = compose_search_pill(
+                &rendered_view,
+                cols,
+                body_rows,
+                &self.search_input,
+                &match_badge,
+            );
+            (overlaid, doc_pct, Vec::new())
+        } else {
+            (rendered_view, doc_pct, doc_placements)
         };
+
+        let header_styled = render_header_bar(
+            &self.target,
+            tab,
+            &self.loading,
+            &self.cache,
+            self.history.len(),
+            &self.pending_review,
+            hidden_count,
+            self.hide_collapsed,
+            cols,
+        );
+
+        let footer_styled = render_footer_bar(
+            &self.target,
+            diff_cursor_active,
+            self.diff_visual_anchor.is_some(),
+            self.goto_mode,
+            self.search_mode,
+            self.overlay.as_ref(),
+            &self.search_query,
+            &self.search_matches,
+            self.search_match_pos,
+            &self.status_msg,
+            &pct,
+            cols,
+        );
 
         let clear_imgs = if self.had_placed_images {
             CLEAR_PLACEMENTS_SEQ
@@ -2063,61 +2179,30 @@ impl AppState {
         buf.push_str("\x1b[H");
         self.had_placed_images = false;
 
-        // Top bar (Nord Frost blue)
-        buf.push_str(&bg_rgb(46, 64, 96));
-        buf.push_str(&fg_rgb(245, 247, 250));
-        buf.push_str(BOLD);
-        buf.push_str(&clip_plain(&header_text, cols));
-        buf.push_str(RST);
+        // Modern styled Top Header Bar
+        buf.push_str(&header_styled);
         buf.push_str("\r\n");
 
-        let visual_range = if diff_cursor_active {
-            self.diff_visual_anchor
-                .map(|a| (a.min(self.diff_cursor), a.max(self.diff_cursor)))
-        } else {
-            None
-        };
-
         for row in 0..body_rows {
-            let li = top + row;
             buf.push_str("\x1b[2K");
-            if let Some(ln) = lines.get(li) {
-                if !is_loading && self.overlay.is_none() && diff_cursor_active {
-                    if li == self.diff_cursor {
-                        buf.push_str(&bg_rgb(67, 76, 94));
-                        buf.push_str(BOLD);
-                        buf.push_str(C_CYAN);
-                        buf.push_str("▸ ");
-                        buf.push_str(RST);
-                    } else if visual_range.is_some_and(|(lo, hi)| li >= lo && li <= hi) {
-                        buf.push_str(&bg_rgb(59, 66, 82));
-                        buf.push_str(BOLD);
-                        buf.push_str(C_YELLOW);
-                        buf.push_str("┃ ");
-                        buf.push_str(RST);
-                    } else {
-                        buf.push_str("  ");
-                    }
-                }
-                if !is_loading && self.overlay.is_none() && !self.search_query.is_empty() {
-                    buf.push_str(&highlight_ansi_line(ln, &self.search_query));
-                } else {
-                    buf.push_str(ln);
-                }
+            if let Some(ln) = final_rows.get(row) {
+                buf.push_str(ln);
                 buf.push_str(RST);
             }
             buf.push_str("\r\n");
         }
 
-        // Bottom status bar
-        buf.push_str(&bg_rgb(46, 52, 64));
-        buf.push_str(&fg_rgb(216, 222, 233));
-        buf.push_str(&clip_plain(&footer_text, cols));
-        buf.push_str(RST);
+        // Modern styled Bottom Status Bar
+        buf.push_str(&footer_styled);
 
         // Place visible Kitty Graphics images
-        if !is_loading && self.overlay.is_none() && self.show_images && !placements.is_empty() {
-            for sp in visible_placements(&placements, top, body_rows as u16, self.cols) {
+        if !is_loading
+            && !modal_open
+            && !self.search_mode
+            && self.show_images
+            && !placements.is_empty()
+        {
+            for sp in visible_placements(&placements, doc_top, body_rows as u16, self.cols) {
                 if let Some((img_id, tx_seq)) = prepare_image(sp.url) {
                     if !tx_seq.is_empty() {
                         buf.push_str(&tx_seq);
@@ -2130,6 +2215,26 @@ impl AppState {
 
         buf.push_str(SYNC_END);
         buf
+    }
+
+    fn diff_file_review_counts(&self) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
+        let mut threads_by_file: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(TabPayload::Diff { threads, .. }) = &self.cache[Tab::Diff.index()] {
+            for th in threads {
+                if !(self.hide_collapsed && th.is_resolved) {
+                    *threads_by_file.entry(th.path.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut drafts_by_file: BTreeMap<String, usize> = BTreeMap::new();
+        for c in &self.pending_review.comments {
+            let p = match &c.target {
+                PendingCommentTarget::Inline { path, .. }
+                | PendingCommentTarget::ThreadReply { path, .. } => path,
+            };
+            *drafts_by_file.entry(p.clone()).or_default() += 1;
+        }
+        (threads_by_file, drafts_by_file)
     }
 }
 
@@ -2172,67 +2277,644 @@ fn wrap_text_doc(text: &str, cols: usize) -> RenderedDoc {
     }
 }
 
-fn render_overlay(ov: &Overlay, cols: usize) -> (Vec<String>, usize, usize) {
-    let mut lines = Vec::new();
-    let (title, sel_idx, total) = match ov {
-        Overlay::Links { items, idx } => (
-            " Linked Issues & PRs  (Enter:Open  o:Browser  Esc:Cancel)",
-            *idx,
-            items.len(),
-        ),
-        Overlay::DiffFiles { items, idx } => (
-            " Changed Files in Diff  (Enter:Jump  Esc:Cancel)",
-            *idx,
-            items.len(),
-        ),
-        Overlay::Help { .. } => (" Keyboard Shortcuts  (?/Esc/q:Close)", 0, 0),
-        Overlay::Review { .. } => (" Submit Pull Request Review", 0, 0),
-    };
-    lines.push(format!("{BOLD}{C_CYAN}{title}{RST}"));
-    lines.push(format!("{C_BORDER}{}{RST}", "─".repeat(cols)));
+struct GotoCandidate {
+    tag: String,
+    label: String,
+    display_id: String,
+    target: String,
+}
 
-    match ov {
-        Overlay::Links { items, idx } => {
-            if items.is_empty() {
-                lines.push(format!("  {C_MUTED}(None found){RST}"));
-            } else {
-                for (i, it) in items.iter().enumerate() {
-                    let row = format!("  [{:<6}]  {}", it.tag, it.label);
-                    if i == *idx {
-                        lines.push(format!(
-                            "{}{}{BOLD}{}{RST}",
-                            bg_rgb(136, 192, 208),
-                            fg_rgb(20, 24, 30),
-                            clip_plain(&row, cols)
-                        ));
-                    } else {
-                        lines.push(row);
-                    }
-                }
-            }
-        }
-        Overlay::DiffFiles { items, idx } => {
-            if items.is_empty() {
-                lines.push(format!("  {C_MUTED}(None found){RST}"));
-            } else {
-                for (i, it) in items.iter().enumerate() {
-                    let row = format!("  +{:<4} -{:<4}  {}", it.added, it.removed, it.path);
-                    if i == *idx {
-                        lines.push(format!(
-                            "{}{}{BOLD}{}{RST}",
-                            bg_rgb(136, 192, 208),
-                            fg_rgb(20, 24, 30),
-                            clip_plain(&row, cols)
-                        ));
-                    } else {
-                        lines.push(row);
-                    }
-                }
-            }
-        }
-        Overlay::Help { .. } | Overlay::Review { .. } => {}
+/// Case-insensitive fuzzy scorer: exact/prefix/substring matches rank highest,
+/// followed by compact ordered subsequence matches.
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return Some(1);
     }
-    (lines, sel_idx, total)
+    if let Some(pos) = h.find(&n) {
+        return Some(1000usize.saturating_sub(pos));
+    }
+    let mut hi = h.chars();
+    let mut matched = 0usize;
+    let mut span = 0usize;
+    let mut started = false;
+    for nc in n.chars() {
+        let mut found = false;
+        for hc in hi.by_ref() {
+            if started {
+                span += 1;
+            }
+            if hc == nc {
+                started = true;
+                matched += 1;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(200usize.saturating_sub(span).saturating_add(matched))
+}
+
+#[derive(Clone, Copy)]
+enum ModalAlign {
+    Center,
+    TopThird,
+}
+
+struct ModalSpec<'a> {
+    title: &'a str,
+    title_right: &'a str,
+    footer_left: &'a str,
+    footer_right: &'a str,
+    border_rgb: (u8, u8, u8),
+    max_w: usize,
+    min_w: usize,
+    align: ModalAlign,
+}
+
+/// Unified floating rounded-box modal compositor with soft 1-cell drop shadow over
+/// the dimmed underlying document lines. Every row is strictly fitted to `inner_w`
+/// via `fit_ansi` so box borders never overflow or misalign even on narrow panes or CJK text.
+fn composite_floating_modal(
+    bg_lines: &[String],
+    bg_top: usize,
+    cols: usize,
+    body_rows: usize,
+    spec: &ModalSpec<'_>,
+    content: &[(String, bool)],
+    scroll_top: usize,
+) -> Vec<String> {
+    let modal_bg = bg_rgb(30, 36, 48);
+    let sel_bg = bg_rgb(56, 70, 96);
+    let shadow_bg = bg_rgb(13, 16, 22);
+    let (br, bg, bb) = spec.border_rgb;
+    let border_fg = fg_rgb(br, bg, bb);
+    let title_fg = fg_rgb(245, 247, 250);
+    let dim_bg_fg = fg_rgb(76, 86, 106);
+
+    let box_w = cols
+        .saturating_sub(6)
+        .clamp(spec.min_w.min(cols), spec.max_w.min(cols));
+    let inner_w = box_w.saturating_sub(4).max(10);
+
+    let max_box_h = body_rows.saturating_sub(2).max(4.min(body_rows));
+    let box_h = (content.len() + 2).min(max_box_h).max(4.min(body_rows));
+
+    let box_x = cols.saturating_sub(box_w) / 2;
+    let box_y = match spec.align {
+        ModalAlign::Center => body_rows.saturating_sub(box_h) / 2,
+        ModalAlign::TopThird => (body_rows.saturating_sub(box_h) / 4).min(3),
+    };
+
+    // Top border: `╭─ Title ────────────── Right ─╮`
+    let title_w = styled_width(spec.title);
+    let tr_w = styled_width(spec.title_right);
+    let top_border = if !spec.title_right.is_empty() && box_w >= 6 + title_w + tr_w {
+        let mid = box_w - 5 - title_w - tr_w;
+        format!(
+            "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{}{RST}{modal_bg}{border_fg}{}{}{modal_bg}{border_fg}─╮{RST}",
+            spec.title,
+            "─".repeat(mid),
+            spec.title_right
+        )
+    } else if box_w >= 4 + title_w {
+        let fill = box_w - 3 - title_w;
+        format!(
+            "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{}{RST}{modal_bg}{border_fg}{}╮{RST}",
+            spec.title,
+            "─".repeat(fill)
+        )
+    } else {
+        format!(
+            "{modal_bg}{border_fg}╭{}╮{RST}",
+            "─".repeat(box_w.saturating_sub(2))
+        )
+    };
+
+    // Bottom border: `╰─ Hints ─────────────── 1/5 ─╯`
+    let fl_w = styled_width(spec.footer_left);
+    let fr_w = styled_width(spec.footer_right);
+    let bot_border = if !spec.footer_right.is_empty() && box_w >= 6 + fl_w + fr_w {
+        let mid = box_w - 5 - fl_w - fr_w;
+        format!(
+            "{modal_bg}{border_fg}╰─{C_MUTED}{}{RST}{modal_bg}{border_fg}{}{C_CYAN}{}{RST}{modal_bg}{border_fg}─╯{RST}",
+            spec.footer_left,
+            "─".repeat(mid),
+            spec.footer_right
+        )
+    } else if !spec.footer_left.is_empty() && box_w >= 5 + fl_w {
+        let mid = box_w - 4 - fl_w;
+        format!(
+            "{modal_bg}{border_fg}╰─{C_MUTED}{}{RST}{modal_bg}{border_fg}{}─╯{RST}",
+            spec.footer_left,
+            "─".repeat(mid)
+        )
+    } else {
+        format!(
+            "{modal_bg}{border_fg}╰{}╯{RST}",
+            "─".repeat(box_w.saturating_sub(2))
+        )
+    };
+
+    let mut out = Vec::with_capacity(body_rows);
+    for row in 0..body_rows {
+        let bg_plain = bg_lines
+            .get(bg_top + row)
+            .map(|l| strip_ansi(l))
+            .unwrap_or_default();
+
+        if row >= box_y && row < box_y + box_h {
+            let local_r = row - box_y;
+            let modal_row = if local_r == 0 {
+                top_border.clone()
+            } else if local_r + 1 == box_h {
+                bot_border.clone()
+            } else {
+                let (line, is_sel) = content
+                    .get(scroll_top + local_r - 1)
+                    .map(|(s, b)| (s.as_str(), *b))
+                    .unwrap_or(("", false));
+                let fill_bg = if is_sel { &sel_bg } else { &modal_bg };
+                let fitted = fit_ansi(line, inner_w, fill_bg);
+                format!("{modal_bg}{border_fg}│ {RST}{fill_bg}{fitted}{modal_bg}{border_fg} │{RST}")
+            };
+
+            let left_bg = slice_plain_cols(&bg_plain, 0, box_x);
+            let has_r_shadow = local_r > 0 && box_x + box_w < cols;
+            let r_start = box_x + box_w + usize::from(has_r_shadow);
+            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
+            let r_shadow = if has_r_shadow {
+                format!("{shadow_bg} {RST}")
+            } else {
+                String::new()
+            };
+
+            out.push(format!(
+                "{DIM}{dim_bg_fg}{left_bg}{RST}{modal_row}{r_shadow}{DIM}{dim_bg_fg}{right_bg}{RST}"
+            ));
+        } else if row == box_y + box_h && box_x + 1 < cols {
+            let sh_x = box_x + 1;
+            let sh_w = box_w.min(cols.saturating_sub(sh_x));
+            let left_bg = slice_plain_cols(&bg_plain, 0, sh_x);
+            let r_start = sh_x + sh_w;
+            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
+            out.push(format!(
+                "{DIM}{dim_bg_fg}{left_bg}{RST}{shadow_bg}{}{RST}{DIM}{dim_bg_fg}{right_bg}{RST}",
+                " ".repeat(sh_w)
+            ));
+        } else {
+            let full_bg = slice_plain_cols(&bg_plain, 0, cols);
+            out.push(format!("{DIM}{dim_bg_fg}{full_bg}{RST}"));
+        }
+    }
+    out
+}
+
+fn tag_pill(tag: &str) -> String {
+    match tag {
+        "PR" => pill("PR", Some("#a3be8c"), (163, 190, 140)),
+        "BlkdBy" => pill("BlkdBy", Some("#bf616a"), (191, 97, 106)),
+        "Blocks" => pill("Blocks", Some("#ebcb8b"), (235, 203, 139)),
+        "Parent" => pill("Parent", Some("#b48ead"), (180, 142, 173)),
+        "Sub" => pill("Sub", Some("#5e81ac"), (94, 129, 172)),
+        "Linear" => pill("Linear", Some("#5e81ac"), (94, 129, 172)),
+        "GH" => pill("Issue", Some("#88c0d0"), (136, 192, 208)),
+        "MD" => pill("MD", Some("#b48ead"), (180, 142, 173)),
+        "Recent" => pill("Recent", Some("#4c566a"), (76, 86, 106)),
+        other => pill(other, Some("#4c566a"), (76, 86, 106)),
+    }
+}
+
+fn target_kind_badge(target: &Target) -> String {
+    match target.kind {
+        TargetKind::GitHubPr => pill("PR", Some("#a3be8c"), (163, 190, 140)),
+        TargetKind::GitHubIssue => pill("Issue", Some("#88c0d0"), (136, 192, 208)),
+        TargetKind::LinearIssue => pill("Linear", Some("#5e81ac"), (94, 129, 172)),
+        TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
+            pill("MD", Some("#b48ead"), (180, 142, 173))
+        }
+        TargetKind::Unknown => String::new(),
+    }
+}
+
+/// Modern Command Palette modal (`O` / `:` / `Ctrl-K`) with live parsed-target preview
+/// and fuzzy-filtered Linked + Recent suggestions.
+#[allow(clippy::too_many_arguments)]
+fn compose_goto_palette(
+    bg_lines: &[String],
+    bg_top: usize,
+    cols: usize,
+    body_rows: usize,
+    current_target: &Target,
+    input: &str,
+    selected: Option<usize>,
+    preview: Option<&Target>,
+    candidates: &[GotoCandidate],
+) -> (Vec<String>, String) {
+    let modal_bg = bg_rgb(30, 36, 48);
+    let input_bg = bg_rgb(42, 50, 66);
+    let sel_bg = bg_rgb(56, 70, 96);
+    let box_w = cols.saturating_sub(6).clamp(36.min(cols), 76.min(cols));
+    let inner_w = box_w.saturating_sub(4).max(12);
+
+    let placeholder = match current_target.kind {
+        TargetKind::LinearIssue => {
+            let team = current_target.linear_team_prefix().unwrap_or("DEV");
+            format!("{team}-123, 123, PR#42, README.md, or filter…")
+        }
+        TargetKind::GitHubPr => "#42, issue#42, DEV-123, README.md, or filter…".to_owned(),
+        TargetKind::GitHubIssue => "#42, PR#42, DEV-123, README.md, or filter…".to_owned(),
+        _ => "DEV-123, PR#42, README.md, URL, or filter…".to_owned(),
+    };
+
+    let mut content: Vec<(String, bool)> = Vec::new();
+
+    // Styled command input box row
+    let prompt_left = if input.is_empty() {
+        format!(
+            "{input_bg} {BOLD}{C_CYAN}❯{RST}{input_bg} {C_CYAN}█{DIM}{C_MUTED}{placeholder}{RST}{input_bg}"
+        )
+    } else {
+        format!(
+            "{input_bg} {BOLD}{C_CYAN}❯{RST}{input_bg} {BOLD}{}{input_bg}{C_CYAN}█{RST}{input_bg}",
+            input
+        )
+    };
+    let preview_right = if let Some(t) = preview {
+        format!(
+            "{} {C_CYAN}{}{RST}{input_bg} ",
+            target_kind_badge(t),
+            t.title
+        )
+    } else if !input.trim().is_empty() && !candidates.is_empty() {
+        format!("{DIM}{C_MUTED}↵ fuzzy match{RST}{input_bg} ")
+    } else {
+        String::new()
+    };
+    let lw = styled_width(&prompt_left);
+    let rw = styled_width(&preview_right);
+    let input_row = if !preview_right.is_empty() && inner_w > lw + rw + 1 {
+        format!(
+            "{prompt_left}{}{preview_right}",
+            " ".repeat(inner_w - lw - rw)
+        )
+    } else {
+        fit_ansi(&prompt_left, inner_w, &input_bg)
+    };
+    content.push((input_row, false));
+
+    content.push((
+        format!("{modal_bg}{C_BORDER}{}{RST}{modal_bg}", "─".repeat(inner_w)),
+        false,
+    ));
+
+    if candidates.is_empty() {
+        let msg = if input.trim().is_empty() {
+            "Type an issue ID (DEV-123), PR#42, path (README.md), or URL"
+        } else if preview.is_some() {
+            "Press Enter to open target"
+        } else {
+            "No matching linked/recent items"
+        };
+        content.push((
+            format!("{modal_bg}  {DIM}{C_MUTED}{msg}{RST}{modal_bg}"),
+            false,
+        ));
+    } else {
+        let sec_hdr = if input.trim().is_empty() {
+            "Linked & Recent"
+        } else {
+            "Matches"
+        };
+        content.push((
+            format!(
+                "{modal_bg}{DIM}{C_MUTED} {sec_hdr} ({}){RST}{modal_bg}",
+                candidates.len()
+            ),
+            false,
+        ));
+        for (i, c) in candidates.iter().enumerate() {
+            let is_sel = selected == Some(i);
+            let row_bg = if is_sel { &sel_bg } else { &modal_bg };
+            let mark = if is_sel {
+                format!("{BOLD}{C_CYAN}▸{RST}{row_bg}")
+            } else {
+                " ".to_owned()
+            };
+            let badge = tag_pill(&c.tag);
+            let row = format!(
+                "{row_bg}{mark} {badge}{row_bg} {BOLD}{}{RST}{row_bg}",
+                c.label
+            );
+            content.push((row, is_sel));
+        }
+    }
+
+    let max_inner_h = body_rows.saturating_sub(4).max(2);
+    let sel_row = content.iter().position(|(_, s)| *s).unwrap_or(0);
+    let scroll_top = if sel_row >= max_inner_h {
+        (sel_row + 1).saturating_sub(max_inner_h)
+    } else {
+        0
+    };
+
+    let title_right = if let Some(t) = preview {
+        format!(" {C_GREEN}✓ {}{RST} ", t.title)
+    } else {
+        String::new()
+    };
+    let footer_right = match selected {
+        Some(i) if !candidates.is_empty() => format!(" {}/{} ", i + 1, candidates.len()),
+        _ if !candidates.is_empty() => format!(" {} ", candidates.len()),
+        _ => String::new(),
+    };
+    let spec = ModalSpec {
+        title: " ⌘ Quick Jump ",
+        title_right: &title_right,
+        footer_left: " ↑/↓:Select  Tab:Fill  Enter:Jump  Esc:Close ",
+        footer_right: &footer_right,
+        border_rgb: (136, 192, 208),
+        max_w: 76,
+        min_w: 36,
+        align: ModalAlign::TopThird,
+    };
+    let out = composite_floating_modal(
+        bg_lines, bg_top, cols, body_rows, &spec, &content, scroll_top,
+    );
+    (out, footer_right.trim().to_owned())
+}
+
+/// Top-right docked floating search pill overlaid over the non-dimmed live-highlighted document.
+fn compose_search_pill(
+    rendered_view: &[String],
+    cols: usize,
+    body_rows: usize,
+    input: &str,
+    match_badge: &str,
+) -> Vec<String> {
+    if body_rows < 3 || cols < 30 {
+        return rendered_view.to_vec();
+    }
+    let modal_bg = bg_rgb(30, 36, 48);
+    let shadow_bg = bg_rgb(13, 16, 22);
+    let border_fg = fg_rgb(235, 203, 139);
+    let title_fg = fg_rgb(245, 247, 250);
+
+    let box_w = cols.saturating_sub(4).clamp(28.min(cols), 46.min(cols));
+    let inner_w = box_w.saturating_sub(4).max(10);
+    let box_x = cols.saturating_sub(box_w + 2);
+
+    let title = " / Find ";
+    let badge = if match_badge.is_empty() {
+        String::new()
+    } else if match_badge == "0/0" {
+        format!(" {C_RED}{match_badge}{RST} ")
+    } else {
+        format!(" {C_GREEN}{match_badge}{RST} ")
+    };
+    let tw = styled_width(title);
+    let bw = styled_width(&badge);
+    let top_border = if !badge.is_empty() && box_w >= 6 + tw + bw {
+        format!(
+            "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title}{RST}{modal_bg}{border_fg}{}{badge}{modal_bg}{border_fg}─╮{RST}",
+            "─".repeat(box_w - 5 - tw - bw)
+        )
+    } else {
+        format!(
+            "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title}{RST}{modal_bg}{border_fg}{}╮{RST}",
+            "─".repeat(box_w.saturating_sub(3 + tw))
+        )
+    };
+
+    let prompt = if input.is_empty() {
+        format!(
+            "{modal_bg}{C_YELLOW}❯{RST}{modal_bg} {C_YELLOW}█{DIM}{C_MUTED}type to search…{RST}{modal_bg}"
+        )
+    } else {
+        format!("{modal_bg}{C_YELLOW}❯{RST}{modal_bg} {BOLD}{input}{C_YELLOW}█{RST}{modal_bg}")
+    };
+    let mid_row = format!(
+        "{modal_bg}{border_fg}│ {RST}{modal_bg}{}{modal_bg}{border_fg} │{RST}",
+        fit_ansi(&prompt, inner_w, &modal_bg)
+    );
+
+    let hint = " ↑/↓:Match  Enter:Lock  Esc:Clr ";
+    let hw = styled_width(hint);
+    let bot_border = if box_w >= 5 + hw {
+        format!(
+            "{modal_bg}{border_fg}╰─{C_MUTED}{hint}{RST}{modal_bg}{border_fg}{}─╯{RST}",
+            "─".repeat(box_w - 4 - hw)
+        )
+    } else {
+        format!(
+            "{modal_bg}{border_fg}╰{}╯{RST}",
+            "─".repeat(box_w.saturating_sub(2))
+        )
+    };
+
+    let mut out = rendered_view.to_vec();
+    for (r, overlay_str) in [top_border, mid_row, bot_border].into_iter().enumerate() {
+        if r >= out.len() {
+            break;
+        }
+        let left_clip = fit_ansi(&out[r], box_x, "");
+        let r_shadow = if r > 0 && box_x + box_w < cols {
+            format!("{shadow_bg} {RST}")
+        } else {
+            String::new()
+        };
+        out[r] = format!("{left_clip}{overlay_str}{r_shadow}");
+    }
+    if out.len() > 3 && box_x + 1 < cols {
+        let sh_x = box_x + 1;
+        let sh_w = box_w.min(cols.saturating_sub(sh_x));
+        let left_clip = fit_ansi(&out[3], sh_x, "");
+        out[3] = format!("{left_clip}{shadow_bg}{}{RST}", " ".repeat(sh_w));
+    }
+    out
+}
+
+/// Centered floating Linked Issues & PRs picker modal (`l`).
+fn compose_links_modal(
+    bg_lines: &[String],
+    bg_top: usize,
+    cols: usize,
+    body_rows: usize,
+    items: &[LinkedItem],
+    selected_idx: usize,
+) -> (Vec<String>, String) {
+    let modal_bg = bg_rgb(30, 36, 48);
+    let sel_bg = bg_rgb(56, 70, 96);
+    let sel = selected_idx.min(items.len().saturating_sub(1));
+
+    let mut content: Vec<(String, bool)> = Vec::new();
+    if items.is_empty() {
+        content.push((
+            format!("{modal_bg}  {DIM}{C_MUTED}(None found){RST}{modal_bg}"),
+            false,
+        ));
+    } else {
+        for (i, it) in items.iter().enumerate() {
+            let is_sel = i == sel;
+            let row_bg = if is_sel { &sel_bg } else { &modal_bg };
+            let mark = if is_sel {
+                format!("{BOLD}{C_CYAN}▸{RST}{row_bg}")
+            } else {
+                " ".to_owned()
+            };
+            let badge = tag_pill(&it.tag);
+            let row = format!(
+                "{row_bg}{mark} {badge}{row_bg} {BOLD}{}{RST}{row_bg}",
+                it.label
+            );
+            content.push((row, is_sel));
+        }
+    }
+
+    let inner_h = body_rows.saturating_sub(4).max(2);
+    let scroll_top = if sel >= inner_h {
+        (sel + 1).saturating_sub(inner_h)
+    } else {
+        0
+    };
+    let pct = if items.is_empty() {
+        String::new()
+    } else {
+        format!(" {}/{} ", sel + 1, items.len())
+    };
+    let title = format!(" Linked Issues & PRs ({}) ", items.len());
+    let spec = ModalSpec {
+        title: &title,
+        title_right: "",
+        footer_left: " j/k:Select  Enter:Open  o:Browser  Esc/q:Close ",
+        footer_right: &pct,
+        border_rgb: (136, 192, 208),
+        max_w: 80,
+        min_w: 36,
+        align: ModalAlign::Center,
+    };
+    let out = composite_floating_modal(
+        bg_lines, bg_top, cols, body_rows, &spec, &content, scroll_top,
+    );
+    (out, pct.trim().to_owned())
+}
+
+/// Visual 5-block GitHub-style diffstat bar (`■■■□□`) colored green/red/muted.
+fn diffstat_bar(added: usize, removed: usize, row_bg: &str) -> String {
+    let total = added + removed;
+    if total == 0 {
+        return format!("{DIM}{C_MUTED}□□□□□{RST}{row_bg}");
+    }
+    let blocks = 5usize;
+    let mut add_b = (added * blocks + total / 2) / total;
+    let mut rem_b = (removed * blocks + total / 2) / total;
+    if added > 0 && add_b == 0 {
+        add_b = 1;
+    }
+    if removed > 0 && rem_b == 0 {
+        rem_b = 1;
+    }
+    while add_b + rem_b > blocks {
+        if add_b >= rem_b && add_b > 0 {
+            add_b -= 1;
+        } else {
+            rem_b = rem_b.saturating_sub(1);
+        }
+    }
+    let empty_b = blocks.saturating_sub(add_b + rem_b);
+    format!(
+        "{C_GREEN}{}{C_RED}{}{DIM}{C_MUTED}{}{RST}{row_bg}",
+        "■".repeat(add_b),
+        "■".repeat(rem_b),
+        "□".repeat(empty_b)
+    )
+}
+
+/// Centered floating Changed Files modal (`f`) with diffstat bars and per-file review badges.
+#[allow(clippy::too_many_arguments)]
+fn compose_diff_files_modal(
+    bg_lines: &[String],
+    bg_top: usize,
+    cols: usize,
+    body_rows: usize,
+    items: &[DiffFile],
+    selected_idx: usize,
+    threads_by_file: &BTreeMap<String, usize>,
+    drafts_by_file: &BTreeMap<String, usize>,
+) -> (Vec<String>, String) {
+    let modal_bg = bg_rgb(30, 36, 48);
+    let sel_bg = bg_rgb(56, 70, 96);
+    let sel = selected_idx.min(items.len().saturating_sub(1));
+
+    let total_add: usize = items.iter().map(|f| f.added).sum();
+    let total_del: usize = items.iter().map(|f| f.removed).sum();
+
+    let mut content: Vec<(String, bool)> = Vec::new();
+    if items.is_empty() {
+        content.push((
+            format!("{modal_bg}  {DIM}{C_MUTED}(No changed files){RST}{modal_bg}"),
+            false,
+        ));
+    } else {
+        for (i, f) in items.iter().enumerate() {
+            let is_sel = i == sel;
+            let row_bg = if is_sel { &sel_bg } else { &modal_bg };
+            let mark = if is_sel {
+                format!("{BOLD}{C_CYAN}▸{RST}{row_bg}")
+            } else {
+                " ".to_owned()
+            };
+            let bar = diffstat_bar(f.added, f.removed, row_bg);
+            let mut badges = String::new();
+            if let Some(&tc) = threads_by_file.get(&f.path)
+                && tc > 0
+            {
+                badges.push_str(&format!("  {C_PURPLE}💬{tc}{RST}{row_bg}"));
+            }
+            if let Some(&dc) = drafts_by_file.get(&f.path)
+                && dc > 0
+            {
+                badges.push_str(&format!("  {C_YELLOW}✎{dc}{RST}{row_bg}"));
+            }
+            let row = format!(
+                "{row_bg}{mark} {bar} {C_GREEN}+{:<4}{RST}{row_bg} {C_RED}-{:<4}{RST}{row_bg} {BOLD}{}{RST}{row_bg}{badges}",
+                f.added, f.removed, f.path
+            );
+            content.push((row, is_sel));
+        }
+    }
+
+    let inner_h = body_rows.saturating_sub(4).max(2);
+    let scroll_top = if sel >= inner_h {
+        (sel + 1).saturating_sub(inner_h)
+    } else {
+        0
+    };
+    let pct = if items.is_empty() {
+        String::new()
+    } else {
+        format!(" {}/{} ", sel + 1, items.len())
+    };
+    let title = format!(" Changed Files ({}) ", items.len());
+    let title_right = format!(" {C_GREEN}+{total_add}{RST} {C_RED}-{total_del}{RST} ");
+    let spec = ModalSpec {
+        title: &title,
+        title_right: &title_right,
+        footer_left: " j/k:Select  Enter:Jump  Esc/q:Close ",
+        footer_right: &pct,
+        border_rgb: (163, 190, 140),
+        max_w: 82,
+        min_w: 38,
+        align: ModalAlign::Center,
+    };
+    let out = composite_floating_modal(
+        bg_lines, bg_top, cols, body_rows, &spec, &content, scroll_top,
+    );
+    (out, pct.trim().to_owned())
 }
 
 /// Composite a centered floating rounded-box PR Review modal (with drop shadow) over the
@@ -2246,12 +2928,8 @@ fn compose_review_modal(
     selected_idx: usize,
     status_msg: &str,
 ) -> (Vec<String>, String) {
-    let modal_bg = bg_rgb(32, 38, 50);
-    let sel_bg = bg_rgb(59, 72, 96);
-    let shadow_bg = bg_rgb(14, 17, 23);
-    let border_fg = fg_rgb(235, 203, 139);
-    let title_fg = fg_rgb(245, 247, 250);
-    let dim_bg_fg = fg_rgb(76, 86, 106);
+    let modal_bg = bg_rgb(30, 36, 48);
+    let sel_bg = bg_rgb(56, 70, 96);
 
     let box_w = cols.saturating_sub(6).clamp(36.min(cols), 78.min(cols));
     let inner_w = box_w.saturating_sub(4).max(12);
@@ -2379,95 +3057,28 @@ fn compose_review_modal(
         ));
     }
 
-    let max_box_h = body_rows.saturating_sub(2).max(6.min(body_rows));
-    let box_h = (content.len() + 2).min(max_box_h).max(6.min(body_rows));
-    let inner_h = box_h.saturating_sub(2);
-
-    // Ensure selected row stays visible inside modal scroll window.
+    let inner_h = body_rows.saturating_sub(4).max(4);
     let sel_content_row = content.iter().position(|(_, s)| *s).unwrap_or(0);
-    let top = if sel_content_row >= inner_h {
+    let scroll_top = if sel_content_row >= inner_h {
         (sel_content_row + 1).saturating_sub(inner_h)
     } else {
         0
     };
-
-    let box_x = cols.saturating_sub(box_w) / 2;
-    let box_y = body_rows.saturating_sub(box_h) / 2;
-
-    let title_lbl = " Pull Request Review ";
-    let top_fill = box_w.saturating_sub(3 + visible_width(title_lbl));
-    let top_border = format!(
-        "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title_lbl}{RST}{modal_bg}{border_fg}{}╮{RST}",
-        "─".repeat(top_fill)
-    );
-
-    let left_hint = " 1/2/3:Verdict  e:Edit  d:Del  S:Submit  Esc:Close ";
-    let bot_border = if box_w >= 5 + visible_width(left_hint) {
-        let mid = box_w - 4 - visible_width(left_hint);
-        format!(
-            "{modal_bg}{border_fg}╰─{C_MUTED}{left_hint}{border_fg}{}─╯{RST}",
-            "─".repeat(mid)
-        )
-    } else {
-        format!(
-            "{modal_bg}{border_fg}╰{}╯{RST}",
-            "─".repeat(box_w.saturating_sub(2))
-        )
+    let pct = format!(" {}/{} ", sel + 1, total_items);
+    let spec = ModalSpec {
+        title: " Pull Request Review ",
+        title_right: "",
+        footer_left: " 1/2/3:Verdict  e:Edit  d:Del  S:Submit  Esc:Close ",
+        footer_right: &pct,
+        border_rgb: (235, 203, 139),
+        max_w: 78,
+        min_w: 36,
+        align: ModalAlign::Center,
     };
-
-    let mut out = Vec::with_capacity(body_rows);
-    for row in 0..body_rows {
-        let bg_plain = bg_lines
-            .get(bg_top + row)
-            .map(|l| strip_ansi(l))
-            .unwrap_or_default();
-
-        if row >= box_y && row < box_y + box_h {
-            let local_r = row - box_y;
-            let modal_row = if local_r == 0 {
-                top_border.clone()
-            } else if local_r + 1 == box_h {
-                bot_border.clone()
-            } else {
-                let (line, is_sel) = content
-                    .get(top + local_r - 1)
-                    .map(|(s, b)| (s.as_str(), *b))
-                    .unwrap_or(("", false));
-                let fill_bg = if is_sel { &sel_bg } else { &modal_bg };
-                let padded = pad_ansi(line, inner_w, fill_bg);
-                format!("{modal_bg}{border_fg}│ {RST}{fill_bg}{padded}{modal_bg}{border_fg} │{RST}")
-            };
-
-            let left_bg = slice_plain_cols(&bg_plain, 0, box_x);
-            let has_r_shadow = local_r > 0 && box_x + box_w < cols;
-            let r_start = box_x + box_w + usize::from(has_r_shadow);
-            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
-            let r_shadow = if has_r_shadow {
-                format!("{shadow_bg} {RST}")
-            } else {
-                String::new()
-            };
-
-            out.push(format!(
-                "{DIM}{dim_bg_fg}{left_bg}{RST}{modal_row}{r_shadow}{DIM}{dim_bg_fg}{right_bg}{RST}"
-            ));
-        } else if row == box_y + box_h && box_x + 1 < cols {
-            let sh_x = box_x + 1;
-            let sh_w = box_w.min(cols.saturating_sub(sh_x));
-            let left_bg = slice_plain_cols(&bg_plain, 0, sh_x);
-            let r_start = sh_x + sh_w;
-            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
-            out.push(format!(
-                "{DIM}{dim_bg_fg}{left_bg}{RST}{shadow_bg}{}{RST}{DIM}{dim_bg_fg}{right_bg}{RST}",
-                " ".repeat(sh_w)
-            ));
-        } else {
-            let full_bg = slice_plain_cols(&bg_plain, 0, cols);
-            out.push(format!("{DIM}{dim_bg_fg}{full_bg}{RST}"));
-        }
-    }
-
-    (out, format!("{}/{}", sel + 1, total_items))
+    let out = composite_floating_modal(
+        bg_lines, bg_top, cols, body_rows, &spec, &content, scroll_top,
+    );
+    (out, pct.trim().to_owned())
 }
 
 /// Composite a centered floating rounded-box help modal (with drop shadow) over the
@@ -2479,16 +3090,14 @@ fn compose_help_modal(
     body_rows: usize,
     scroll: &mut usize,
 ) -> (Vec<String>, String) {
-    let modal_bg = bg_rgb(32, 38, 50);
-    let shadow_bg = bg_rgb(14, 17, 23);
-    let border_fg = fg_rgb(136, 192, 208);
-    let title_fg = fg_rgb(245, 247, 250);
+    let modal_bg = bg_rgb(30, 36, 48);
     let desc_fg = fg_rgb(216, 222, 233);
-    let dim_bg_fg = fg_rgb(76, 86, 106);
-
     let box_w = cols.saturating_sub(6).clamp(32.min(cols), 76.min(cols));
     let inner_w = box_w.saturating_sub(4).max(10);
-    let content = build_help_content(inner_w, &modal_bg, &desc_fg);
+    let content: Vec<(String, bool)> = build_help_content(inner_w, &modal_bg, &desc_fg)
+        .into_iter()
+        .map(|s| (s, false))
+        .collect();
 
     let max_box_h = body_rows.saturating_sub(2).max(4.min(body_rows));
     let box_h = (content.len() + 2).min(max_box_h).max(4.min(body_rows));
@@ -2502,89 +3111,285 @@ fn compose_help_modal(
     } else {
         format!("{}%", (top + inner_h) * 100 / content.len().max(1))
     };
+    let fr = format!(" {pct} ");
+    let spec = ModalSpec {
+        title: " Keyboard Shortcuts ",
+        title_right: "",
+        footer_left: " j/k:Scroll  ?/Esc/q:Close ",
+        footer_right: &fr,
+        border_rgb: (136, 192, 208),
+        max_w: 76,
+        min_w: 32,
+        align: ModalAlign::Center,
+    };
+    let out = composite_floating_modal(bg_lines, bg_top, cols, body_rows, &spec, &content, top);
+    (out, pct)
+}
 
-    let box_x = cols.saturating_sub(box_w) / 2;
-    let box_y = body_rows.saturating_sub(box_h) / 2;
+/// Render the modern styled top header bar with target glyph, back-stack pill,
+/// PR pill tabs, and pending-review counter badge.
+#[allow(clippy::too_many_arguments)]
+fn render_header_bar(
+    target: &Target,
+    active_tab: Tab,
+    loading: &[bool; 3],
+    cache: &[Option<TabPayload>; 3],
+    history_len: usize,
+    pending_review: &PendingReview,
+    hidden_count: usize,
+    hide_collapsed: bool,
+    cols: usize,
+) -> String {
+    let bar_bg = bg_rgb(30, 38, 52);
+    let title_fg = fg_rgb(245, 247, 250);
+    let pill_idle_bg = bg_rgb(46, 54, 70);
+    let pill_active_bg = bg_rgb(136, 192, 208);
+    let pill_active_fg = fg_rgb(20, 24, 32);
 
-    // Build top border: `╭─ Keyboard Shortcuts ─────────╮`
-    let title_lbl = " Keyboard Shortcuts ";
-    let top_fill = box_w.saturating_sub(3 + visible_width(title_lbl));
-    let top_border = format!(
-        "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title_lbl}{RST}{modal_bg}{border_fg}{}╮{RST}",
-        "─".repeat(top_fill)
-    );
-
-    // Build bottom border: `╰─ j/k:Scroll  ?/Esc/q:Close ─── ALL ─╯`
-    let left_hint = " j/k:Scroll  ?/Esc/q:Close ";
-    let right_hint = format!(" {pct} ");
-    let bot_border = if box_w >= 6 + visible_width(left_hint) + visible_width(&right_hint) {
-        let mid = box_w - 5 - visible_width(left_hint) - visible_width(&right_hint);
-        format!(
-            "{modal_bg}{border_fg}╰─{C_MUTED}{left_hint}{border_fg}{}{C_CYAN}{right_hint}{border_fg}─╯{RST}",
-            "─".repeat(mid)
-        )
-    } else {
-        format!(
-            "{modal_bg}{border_fg}╰{}╯{RST}",
-            "─".repeat(box_w.saturating_sub(2))
-        )
+    let glyph = match target.kind {
+        TargetKind::GitHubPr => format!("{C_CYAN}⎇{RST}{bar_bg}"),
+        TargetKind::GitHubIssue => format!("{C_GREEN}⊙{RST}{bar_bg}"),
+        TargetKind::LinearIssue => format!("{}◈{RST}{bar_bg}", fg_rgb(129, 161, 193)),
+        TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
+            format!("{C_PURPLE}▤{RST}{bar_bg}")
+        }
+        TargetKind::Unknown => format!("{C_MUTED}◆{RST}{bar_bg}"),
     };
 
-    let mut out = Vec::with_capacity(body_rows);
-    for row in 0..body_rows {
-        let bg_plain = bg_lines
-            .get(bg_top + row)
-            .map(|l| strip_ansi(l))
-            .unwrap_or_default();
-
-        if row >= box_y && row < box_y + box_h {
-            let local_r = row - box_y;
-            let modal_row = if local_r == 0 {
-                top_border.clone()
-            } else if local_r + 1 == box_h {
-                bot_border.clone()
-            } else {
-                let line = content
-                    .get(top + local_r - 1)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let padded = pad_ansi(line, inner_w, &modal_bg);
-                format!(
-                    "{modal_bg}{border_fg}│ {RST}{modal_bg}{padded}{modal_bg}{border_fg} │{RST}"
-                )
-            };
-
-            let left_bg = slice_plain_cols(&bg_plain, 0, box_x);
-            let has_r_shadow = local_r > 0 && box_x + box_w < cols;
-            let r_start = box_x + box_w + usize::from(has_r_shadow);
-            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
-            let r_shadow = if has_r_shadow {
-                format!("{shadow_bg} {RST}")
-            } else {
-                String::new()
-            };
-
-            out.push(format!(
-                "{DIM}{dim_bg_fg}{left_bg}{RST}{modal_row}{r_shadow}{DIM}{dim_bg_fg}{right_bg}{RST}"
-            ));
-        } else if row == box_y + box_h && box_x + 1 < cols {
-            // Subtle 1-row bottom drop shadow shifted +1 col right.
-            let sh_x = box_x + 1;
-            let sh_w = box_w.min(cols.saturating_sub(sh_x));
-            let left_bg = slice_plain_cols(&bg_plain, 0, sh_x);
-            let r_start = sh_x + sh_w;
-            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
-            out.push(format!(
-                "{DIM}{dim_bg_fg}{left_bg}{RST}{shadow_bg}{}{RST}{DIM}{dim_bg_fg}{right_bg}{RST}",
-                " ".repeat(sh_w)
-            ));
-        } else {
-            let full_bg = slice_plain_cols(&bg_plain, 0, cols);
-            out.push(format!("{DIM}{dim_bg_fg}{full_bg}{RST}"));
-        }
+    let mut line = format!(
+        "{bar_bg} {glyph} {BOLD}{title_fg}{}{RST}{bar_bg}",
+        target.title
+    );
+    if history_len > 0 {
+        line.push_str(&format!(
+            " {pill_idle_bg}{C_MUTED} ⌫ {history_len} {RST}{bar_bg}"
+        ));
     }
 
-    (out, pct)
+    if target.kind == TargetKind::GitHubPr {
+        line.push_str("  ");
+        for (k, t) in [("1", Tab::Overview), ("2", Tab::Diff), ("3", Tab::Checks)] {
+            let mark = if loading[t.index()] && cache[t.index()].is_none() {
+                "◌"
+            } else {
+                ""
+            };
+            if t == active_tab {
+                line.push_str(&format!(
+                    "{pill_active_bg}{pill_active_fg}{BOLD} {k} {}{mark} {RST}{bar_bg} ",
+                    t.label()
+                ));
+            } else {
+                line.push_str(&format!(
+                    "{pill_idle_bg}{C_MUTED} {k} {}{mark} {RST}{bar_bg} ",
+                    t.label()
+                ));
+            }
+        }
+        if pending_review.has_unsaved_work() {
+            let n = pending_review.comments.len();
+            let badge_txt = if n > 0 {
+                format!("[R:Review {n}]")
+            } else {
+                "[R:Review*]".to_owned()
+            };
+            line.push_str(&format!(
+                " {}{bar_bg}",
+                pill(&badge_txt, Some("#ebcb8b"), (235, 203, 139))
+            ));
+        }
+        if active_tab == Tab::Diff && hidden_count > 0 {
+            let st = if hide_collapsed { "hidden" } else { "shown" };
+            line.push_str(&format!(
+                " {pill_idle_bg}{C_MUTED} t:{st} {hidden_count} {RST}{bar_bg}"
+            ));
+        }
+    } else if hidden_count > 0 {
+        let st = if hide_collapsed { "hidden" } else { "shown" };
+        line.push_str(&format!(
+            "  {pill_idle_bg}{C_MUTED} t:{st} {hidden_count} {RST}{bar_bg}"
+        ));
+    }
+
+    fit_ansi(&line, cols, &bar_bg)
+}
+
+/// Render keycap-styled shortcuts + semantic status toast pill + scroll indicator in the bottom bar.
+#[allow(clippy::too_many_arguments)]
+fn render_footer_bar(
+    target: &Target,
+    diff_cursor_active: bool,
+    visual_active: bool,
+    goto_mode: bool,
+    search_mode: bool,
+    overlay: Option<&Overlay>,
+    search_query: &str,
+    search_matches: &[usize],
+    search_match_pos: Option<usize>,
+    status_msg: &str,
+    pct: &str,
+    cols: usize,
+) -> String {
+    let bar_bg = bg_rgb(28, 33, 43);
+    let key_bg = bg_rgb(46, 54, 68);
+    let lbl_fg = fg_rgb(176, 186, 204);
+
+    let keycaps = |pairs: &[(&str, &str)]| -> String {
+        let mut s = format!("{bar_bg} ");
+        for (i, (k, lbl)) in pairs.iter().enumerate() {
+            if i > 0 {
+                s.push_str("  ");
+            }
+            s.push_str(&format!(
+                "{key_bg}{BOLD}{C_CYAN} {k} {RST}{bar_bg} {lbl_fg}{lbl}{RST}{bar_bg}"
+            ));
+        }
+        s
+    };
+
+    let left = if goto_mode {
+        keycaps(&[
+            ("↑/↓", "Select"),
+            ("Tab", "Fill"),
+            ("↵", "Jump"),
+            ("Esc", "Close"),
+        ])
+    } else if search_mode {
+        keycaps(&[
+            ("↑/↓", "Match"),
+            ("↵", "Lock"),
+            ("Ctrl-u", "Clear"),
+            ("Esc", "Cancel"),
+        ])
+    } else if let Some(ov) = overlay {
+        match ov {
+            Overlay::Help { .. } => keycaps(&[("j/k", "Scroll"), ("?/Esc", "Close")]),
+            Overlay::Links { .. } => keycaps(&[
+                ("j/k", "Select"),
+                ("↵", "Open"),
+                ("o", "Web"),
+                ("Esc", "Close"),
+            ]),
+            Overlay::DiffFiles { .. } => {
+                keycaps(&[("j/k", "Select"), ("↵", "Jump"), ("Esc", "Close")])
+            }
+            Overlay::Review { .. } => keycaps(&[
+                ("1/2/3", "Verdict"),
+                ("e", "Edit"),
+                ("d", "Del"),
+                ("S", "Submit"),
+                ("Esc", "Close"),
+            ]),
+        }
+    } else if target.kind == TargetKind::GitHubPr && diff_cursor_active {
+        if visual_active {
+            format!(
+                "{bar_bg} {}  {}",
+                pill("VISUAL", Some("#ebcb8b"), (235, 203, 139)),
+                keycaps(&[("j/k", "Extend"), ("c", "Comment range"), ("Esc", "Cancel")])
+            )
+        } else {
+            keycaps(&[
+                ("c", "Inline/Reply"),
+                ("V", "Range"),
+                ("x", "Del"),
+                ("R", "Review"),
+                ("f", "Files"),
+                ("O", "Jump"),
+                ("?", "Help"),
+            ])
+        }
+    } else {
+        match target.kind {
+            TargetKind::GitHubPr => keycaps(&[
+                ("1-3", "Tabs"),
+                ("R", "Review"),
+                ("f", "Files"),
+                ("l", "Links"),
+                ("O", "Jump"),
+                ("c", "Cmt"),
+                ("?", "Help"),
+            ]),
+            TargetKind::LinearIssue => keycaps(&[
+                ("l", "Links"),
+                ("O", "Jump"),
+                ("c", "Cmt"),
+                ("/", "Find"),
+                ("t", "Fold"),
+                ("o", "Web"),
+                ("?", "Help"),
+            ]),
+            TargetKind::MarkdownFile => keycaps(&[
+                ("e", "Edit"),
+                ("l", "Links"),
+                ("O", "Jump"),
+                ("/", "Find"),
+                ("o", "Open"),
+                ("?", "Help"),
+            ]),
+            _ => keycaps(&[
+                ("l", "Links"),
+                ("O", "Jump"),
+                ("/", "Find"),
+                ("o", "Web"),
+                ("?", "Help"),
+            ]),
+        }
+    };
+
+    let mut right_parts: Vec<String> = Vec::new();
+    if !search_mode && !search_query.is_empty() {
+        let badge = if search_matches.is_empty() {
+            format!("{C_RED}/{search_query} 0/0{RST}{bar_bg}")
+        } else {
+            let pos = search_match_pos.map_or(1, |p| p + 1);
+            format!(
+                "{C_YELLOW}/{search_query} {pos}/{}{RST}{bar_bg}",
+                search_matches.len()
+            )
+        };
+        right_parts.push(badge);
+    }
+    if !status_msg.is_empty() && !matches!(overlay, Some(Overlay::Review { .. })) {
+        let low = status_msg.to_ascii_lowercase();
+        let toast = if low.contains("fail") || low.contains("invalid") || low.contains("error") {
+            pill(status_msg, Some("#bf616a"), (191, 97, 106))
+        } else if low.contains("pending") || low.contains("unsaved") || low.contains("visual") {
+            pill(status_msg, Some("#ebcb8b"), (235, 203, 139))
+        } else if low.contains("submitted")
+            || low.contains("posted")
+            || low.contains("updated")
+            || low.contains("copied")
+            || low.contains("reloaded")
+        {
+            pill(status_msg, Some("#a3be8c"), (163, 190, 140))
+        } else {
+            format!("{C_CYAN}{status_msg}{RST}{bar_bg}")
+        };
+        right_parts.push(toast);
+    }
+    if !pct.is_empty() {
+        right_parts.push(format!("{key_bg}{C_CYAN} {pct} {RST}{bar_bg}"));
+    }
+
+    let right = if right_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", right_parts.join(&format!("{bar_bg}  ")))
+    };
+
+    let rw = styled_width(&right);
+    let lw = styled_width(&left);
+    let full = if lw + rw < cols {
+        format!("{left}{bar_bg}{}{right}", " ".repeat(cols - lw - rw))
+    } else if rw < cols {
+        let avail_l = cols.saturating_sub(rw);
+        format!("{}{right}", fit_ansi(&left, avail_l, &bar_bg))
+    } else {
+        right
+    };
+
+    fit_ansi(&full, cols, &bar_bg)
 }
 
 fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<String> {
@@ -2602,8 +3407,11 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
         (
             "Jump & Links",
             &[
-                ("O / : / Ctrl-k", "Jump to DEV-123, PR#42, #42, or URL"),
-                ("l", "Open linked PRs / Issues in-place"),
+                (
+                    "O / : / Ctrl-k",
+                    "Quick Jump palette (ID, URL, or fuzzy filter)",
+                ),
+                ("l", "Floating Linked PRs / Issues picker"),
                 ("Backspace", "Go back in navigation history"),
             ],
         ),
@@ -2623,7 +3431,7 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
         (
             "Search & View",
             &[
-                ("/ / n / N", "Search / next / previous match"),
+                ("/ / n / N", "Live floating search / next / previous match"),
                 ("Esc", "Clear search (or quit)"),
                 ("t", "Toggle collapsed bot comments"),
                 ("i", "Toggle inline Kitty images"),
@@ -3295,5 +4103,97 @@ index 1111111..2222222 100644
                 .iter()
                 .any(|e| matches!(e, Effect::FetchTab { tab: Tab::Diff, .. }))
         );
+    }
+
+    #[test]
+    fn command_palette_renders_floating_modal_with_live_preview_and_fuzzy_suggestions() {
+        let t1 = Target::parse("https://linear.app/acme/issue/DEV-100/first", "");
+        let (mut app, _) = AppState::new(
+            t1,
+            Config::default(),
+            vec![],
+            90,
+            26,
+            CellMetrics::default(),
+            0,
+        );
+        // Populate overview with a linked PR so suggestions appear in Quick Jump.
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Text(
+                "Tracking https://github.com/acme/api/pull/77 and DEV-200".into(),
+            )),
+        });
+
+        // Press `O` -> floating Quick Jump palette appears with suggestions.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('O'))));
+        let plain = strip_ansi(&app.render_frame(|_| None));
+        assert!(plain.contains("⌘ Quick Jump"));
+        assert!(plain.contains("Linked & Recent"));
+        assert!(plain.contains("#77"));
+
+        // Type `DEV-999` -> live target preview badge appears right inside the palette!
+        for ch in "DEV-999".chars() {
+            let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char(ch))));
+        }
+        let prev_plain = strip_ansi(&app.render_frame(|_| None));
+        assert!(prev_plain.contains("Linear"));
+        assert!(prev_plain.contains("DEV-999"));
+
+        // Clear with Ctrl-U, fuzzy-filter by `"77"`, select with Down and hit Enter -> jumps to PR #77!
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::CtrlU)));
+        for ch in "77".chars() {
+            let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char(ch))));
+        }
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Down)));
+        let effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Enter)));
+        assert!(!app.goto_mode);
+        assert_eq!(app.target.canonical_id(), "pr:acme/api#77");
+        assert!(!effs.is_empty());
+    }
+
+    #[test]
+    fn live_floating_search_highlights_incrementally_and_restores_on_esc() {
+        let t1 = Target::parse("https://linear.app/acme/issue/DEV-10", "");
+        let (mut app, _) = AppState::new(
+            t1,
+            Config::default(),
+            vec![],
+            84,
+            14,
+            CellMetrics::default(),
+            0,
+        );
+        let mut lines = Vec::new();
+        for i in 0..40 {
+            lines.push(format!("line {i} ordinary text"));
+        }
+        lines[25] = "line 25 needle_token appears here".to_owned();
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Text(lines.join("\n"))),
+        });
+        assert_eq!(app.scroll_pos[Tab::Overview.index()], 0);
+
+        // Press `/` and type `needle` -> incrementally finds match at line 25 and scrolls there!
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('/'))));
+        for ch in "needle".chars() {
+            let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char(ch))));
+        }
+        assert_eq!(app.search_matches, vec![25]);
+        assert_eq!(app.scroll_pos[Tab::Overview.index()], 24);
+        let plain = strip_ansi(&app.render_frame(|_| None));
+        assert!(plain.contains("/ Find"));
+        assert!(plain.contains("1/1"));
+
+        // Press `Esc` -> cancels search and restores original scroll position (0).
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Esc)));
+        assert!(!app.search_mode);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.scroll_pos[Tab::Overview.index()], 0);
     }
 }

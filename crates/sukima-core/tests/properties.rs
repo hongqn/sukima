@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 use sukima_core::ansi::{
-    has_unclosed_osc8, highlight_ansi_line, osc8, slice_plain_cols, strip_ansi, styled_width,
-    visible_width, wrap_ansi_line,
+    fit_ansi, has_unclosed_osc8, highlight_ansi_line, osc8, slice_plain_cols, strip_ansi,
+    styled_width, visible_width, wrap_ansi_line,
 };
 use sukima_core::config::Config;
 use sukima_core::diff::{
@@ -283,6 +283,18 @@ proptest! {
     ) {
         let sliced = slice_plain_cols(&text, start, width);
         prop_assert_eq!(visible_width(&sliced), width);
+    }
+
+    /// `fit_ansi` always produces an exact display width even with embedded SGR escapes & CJK.
+    #[test]
+    fn fit_ansi_always_matches_target_width(
+        a in "[a-zA-Z0-9 隙間]{0,15}",
+        b in "[a-zA-Z0-9 日本語]{0,15}",
+        width in 0usize..35,
+    ) {
+        let styled = format!("\x1b[1m\x1b[38;2;136;192;208m{a}\x1b[0m{b}");
+        let fitted = fit_ansi(&styled, width, "\x1b[48;2;30;36;48m");
+        prop_assert_eq!(styled_width(&fitted), width);
     }
 
     /// `parse_unified_diff` + `render_diff_doc` never panic on arbitrary fuzz strings and

@@ -216,6 +216,41 @@ pub fn pad_ansi(line: &str, target_w: usize, bg: &str) -> String {
     }
 }
 
+/// Clip and right-pad an ANSI-styled string to **exactly** `target_w` display cells,
+/// preserving SGR styles and filling remaining space with `bg`.
+#[must_use]
+pub fn fit_ansi(line: &str, target_w: usize, bg: &str) -> String {
+    let mut out = String::with_capacity(line.len() + target_w);
+    let mut i = 0;
+    let mut w = 0;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        if let Some(seq_len) = match_ansi_prefix(&line[i..]) {
+            out.push_str(&line[i..i + seq_len]);
+            i += seq_len;
+            continue;
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        let cw = char_width(ch);
+        if w + cw > target_w {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+        i += ch.len_utf8();
+    }
+    if w < target_w {
+        if !bg.is_empty() {
+            out.push_str(bg);
+        }
+        out.push_str(&" ".repeat(target_w - w));
+    }
+    out.push_str(RST);
+    out
+}
+
 /// Clip a plain string to `width` cells, right-padding with spaces to fill exactly `width`.
 #[must_use]
 pub fn clip_plain(text: &str, width: usize) -> String {
