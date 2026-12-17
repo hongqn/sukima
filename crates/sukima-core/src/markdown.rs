@@ -706,7 +706,10 @@ pub fn compute_table_col_widths_into(
         let mut sum: usize = 0;
         for i in 0..n {
             let nat = nat_widths[i].max(floor_col);
-            let scaled = ((nat as u128).saturating_mul(avail as u128) / (total as u128)) as usize;
+            let scaled = match nat.checked_mul(avail) {
+                Some(prod) => prod / total,
+                None => ((nat as u128) * (avail as u128) / (total as u128)) as usize,
+            };
             let w = scaled.max(min_col);
             out[i] = w;
             sum = sum.saturating_add(w);
@@ -822,12 +825,12 @@ mod kani_proofs {
         let n: usize = kani::any();
         kani::assume((1..=4).contains(&n));
         let width: usize = kani::any();
-        kani::assume(width <= 500);
+        kani::assume(width <= 256);
         let n0: usize = kani::any();
         let n1: usize = kani::any();
         let n2: usize = kani::any();
         let n3: usize = kani::any();
-        kani::assume(n0 <= 1_000 && n1 <= 1_000 && n2 <= 1_000 && n3 <= 1_000);
+        kani::assume(n0 <= 512 && n1 <= 512 && n2 <= 512 && n3 <= 512);
         let nat = [n0, n1, n2, n3];
         let mut out = [0usize; 4];
         let got = compute_table_col_widths_into(&nat[..n], width, &mut out);

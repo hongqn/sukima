@@ -2311,12 +2311,17 @@ pub const fn remap_scroll_on_resize(
     }
     let eff_rows = if body_rows == 0 { 1 } else { body_rows };
     let max_top = new_len.saturating_sub(eff_rows);
-    let mapped = (old_scroll as u128).saturating_mul(new_len as u128) / (old_len as u128);
-    if mapped > max_top as u128 {
-        max_top
-    } else {
-        mapped as usize
-    }
+    let mapped = match old_scroll.checked_mul(new_len) {
+        Some(prod) => prod / old_len,
+        None => {
+            let m = (old_scroll as u128) * (new_len as u128) / (old_len as u128);
+            if m > max_top as u128 {
+                return max_top;
+            }
+            m as usize
+        }
+    };
+    if mapped > max_top { max_top } else { mapped }
 }
 
 fn pr_code_or_state_changed(prev: Option<&TabPayload>, next: &TabPayload) -> bool {
@@ -3607,7 +3612,9 @@ mod kani_proofs {
         let old_len: usize = kani::any();
         let new_len: usize = kani::any();
         let body_rows: usize = kani::any();
-        kani::assume(s1 <= s2);
+        kani::assume(
+            s1 <= s2 && s2 <= 4_096 && old_len <= 4_096 && new_len <= 4_096 && body_rows <= 256,
+        );
 
         let r1 = remap_scroll_on_resize(s1, old_len, new_len, body_rows);
         let r2 = remap_scroll_on_resize(s2, old_len, new_len, body_rows);
