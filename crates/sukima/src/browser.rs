@@ -15,7 +15,12 @@ pub fn open_in_browser(url: &str, config: &Config) -> Result<String, String> {
         return Err("No URL available".to_owned());
     }
 
-    if let Some(file_path) = clean.strip_prefix("file://") {
+    if let Some(file_path) = clean.strip_prefix("file://")
+        && Path::new(file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+    {
         #[cfg(target_os = "macos")]
         {
             if !config.markdown_app_bundle.trim().is_empty() {

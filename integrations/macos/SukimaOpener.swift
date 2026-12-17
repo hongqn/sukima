@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(url: URL, cfg: OpenerConfig, fromTerminal: Bool) {
         if url.isFileURL {
-            handleMarkdownFile(url: url, cfg: cfg, fromTerminal: fromTerminal)
+            handleFile(url: url, cfg: cfg, fromTerminal: fromTerminal)
             return
         }
 
@@ -141,14 +141,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openInFallbackBrowser(url: url, bundleId: cfg.browserBundle)
     }
 
-    private func handleMarkdownFile(url: URL, cfg: OpenerConfig, fromTerminal: Bool) {
+    private func handleFile(url: URL, cfg: OpenerConfig, fromTerminal: Bool) {
         let ext = url.pathExtension.lowercased()
         let isMd = ext == "md" || ext == "markdown"
-        if isMd && fromTerminal {
-            spawnSukima(["open", url.path, "--mux", "rex"])
+        if isMd {
+            if fromTerminal {
+                spawnSukima(["open", url.path, "--mux", "rex"])
+            } else {
+                openInFallbackMarkdownApp(url: url, preferredBundleId: cfg.markdownAppBundle)
+            }
             return
         }
-        openInFallbackMarkdownApp(url: url, preferredBundleId: cfg.markdownAppBundle)
+        // macOS binds `.html`/`.htm` to whichever app is set as Default web browser;
+        // forward non-Markdown local files to the configured fallback browser.
+        openInFallbackBrowser(url: url, bundleId: cfg.browserBundle)
     }
 
     private func isTrackedWorkURL(_ url: String) -> Bool {
