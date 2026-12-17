@@ -6,7 +6,7 @@ use sukima_core::kitty::{CellMetrics, ImageDims};
 use sukima_core::markdown::ImageSlot;
 use sukima_core::model::{
     GitHubItem, GitHubLabel, GitHubTimelineEntry, LinearAttachment, LinearComment, LinearIssue,
-    LinearRef, LinearSubIssue,
+    LinearRef, LinearRelation, LinearSubIssue,
 };
 use sukima_core::render::{
     RenderContext, parse_iso8601_utc, render_github_item, render_linear_issue,
@@ -44,6 +44,18 @@ fn snapshot_linear_issue_card_with_collapsed_and_threaded_comments() {
             title: "Add Kani proofs".into(),
             state_name: "Done".into(),
             state_color: "#2da44e".into(),
+        }],
+        blocked_by: vec![LinearRelation {
+            identifier: "DEV-40".into(),
+            title: "Define epoch invariant in TLA+".into(),
+            state_name: "Done".into(),
+            state_color: "#2da44e".into(),
+        }],
+        blocking: vec![LinearRelation {
+            identifier: "DEV-50".into(),
+            title: "Ship v0.2 release".into(),
+            state_name: "Todo".into(),
+            state_color: "#5e81ac".into(),
         }],
         attachments: vec![
             LinearAttachment {

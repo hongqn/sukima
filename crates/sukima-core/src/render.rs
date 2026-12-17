@@ -2,8 +2,8 @@
 //! and cycle-safe threaded comment ordering.
 
 use crate::ansi::{
-    BOLD, C_BORDER, C_CYAN, C_GREEN, C_H3, C_MUTED, C_PURPLE, C_RED, DIM, ITALIC, RST, fg_rgb,
-    osc8, pad_ansi, pill, ul_curly_rgb, wrap_ansi_line,
+    BOLD, C_BORDER, C_CYAN, C_GREEN, C_H2, C_H3, C_MUTED, C_PURPLE, C_RED, DIM, ITALIC, RST,
+    fg_rgb, osc8, pad_ansi, pill, ul_curly_rgb, wrap_ansi_line,
 };
 use crate::config::Config;
 use crate::kitty::{CellMetrics, ImagePlacement};
@@ -345,6 +345,58 @@ where
     doc.lines
         .push(format!("{C_BORDER}╰{}╯{RST}", "─".repeat(width - 2)));
     doc.lines.push(String::new());
+
+    if !issue.blocked_by.is_empty() {
+        doc.lines.push(format!(
+            "{BOLD}{C_RED}Blocked by ({}){RST}",
+            issue.blocked_by.len()
+        ));
+        for rel in &issue.blocked_by {
+            let rpill = if rel.state_name.is_empty() {
+                String::new()
+            } else {
+                pill(&rel.state_name, Some(&rel.state_color), (94, 129, 172))
+            };
+            let rurl = if workspace.is_empty() || rel.identifier.is_empty() {
+                String::new()
+            } else {
+                format!("https://linear.app/{workspace}/issue/{}", rel.identifier)
+            };
+            let row = format!(
+                "  {} {rpill} {}",
+                osc8(&rurl, &rel.identifier, Some(&format!("{BOLD}{C_CYAN}"))),
+                rel.title
+            );
+            doc.lines.extend(wrap_ansi_line(&row, width));
+        }
+        doc.lines.push(String::new());
+    }
+
+    if !issue.blocking.is_empty() {
+        doc.lines.push(format!(
+            "{BOLD}{C_H2}Blocking ({}){RST}",
+            issue.blocking.len()
+        ));
+        for rel in &issue.blocking {
+            let rpill = if rel.state_name.is_empty() {
+                String::new()
+            } else {
+                pill(&rel.state_name, Some(&rel.state_color), (94, 129, 172))
+            };
+            let rurl = if workspace.is_empty() || rel.identifier.is_empty() {
+                String::new()
+            } else {
+                format!("https://linear.app/{workspace}/issue/{}", rel.identifier)
+            };
+            let row = format!(
+                "  {} {rpill} {}",
+                osc8(&rurl, &rel.identifier, Some(&format!("{BOLD}{C_CYAN}"))),
+                rel.title
+            );
+            doc.lines.extend(wrap_ansi_line(&row, width));
+        }
+        doc.lines.push(String::new());
+    }
 
     if !issue.children.is_empty() {
         doc.lines

@@ -9,6 +9,12 @@ expression: plain
 │ Branch: feat/dev-42-epoch-guard                                          │
 ╰──────────────────────────────────────────────────────────────────────────╯
 
+Blocked by (1)
+  DEV-40  Done  Define epoch invariant in TLA+
+
+Blocking (1)
+  DEV-50  Todo  Ship v0.2 release
+
 Sub-issues (1)
   DEV-43  Done  Add Kani proofs
 

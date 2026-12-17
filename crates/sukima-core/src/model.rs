@@ -52,6 +52,10 @@ pub struct LinearIssue {
     pub branch_name: String,
     pub description: String,
     pub parent: Option<LinearRef>,
+    #[serde(default)]
+    pub blocked_by: Vec<LinearRelation>,
+    #[serde(default)]
+    pub blocking: Vec<LinearRelation>,
     pub children: Vec<LinearSubIssue>,
     pub attachments: Vec<LinearAttachment>,
     pub comments: Vec<LinearComment>,
@@ -61,6 +65,14 @@ pub struct LinearIssue {
 pub struct LinearRef {
     pub identifier: String,
     pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearRelation {
+    pub identifier: String,
+    pub title: String,
+    pub state_name: String,
+    pub state_color: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +197,18 @@ query SukimaIssue($id: String!) {
     project { name }
     cycle { name }
     parent { identifier title }
+    relations(first: 50) {
+      nodes {
+        type
+        relatedIssue { identifier title state { name color } }
+      }
+    }
+    inverseRelations(first: 50) {
+      nodes {
+        type
+        issue { identifier title state { name color } }
+      }
+    }
     children(first: 50) {
       nodes { identifier title state { name color } }
     }
@@ -275,6 +299,59 @@ fn parse_linear_object(v: &Value) -> Result<LinearIssue, String> {
         }
     });
 
+    let mut blocking: Vec<LinearRelation> = Vec::new();
+    let mut blocked_by: Vec<LinearRelation> = Vec::new();
+    let mut seen_blocking: HashSet<String> = HashSet::new();
+    let mut seen_blocked_by: HashSet<String> = HashSet::new();
+
+    for rel in extract_nodes(v.get("relations")) {
+        let rel_type = str_field(rel, "type").to_ascii_lowercase();
+        let target_issue = rel.get("relatedIssue").or_else(|| rel.get("issue"));
+        if let Some(other) = target_issue {
+            let rid = str_field(other, "identifier");
+            if rid.is_empty() {
+                continue;
+            }
+            let item = LinearRelation {
+                identifier: rid.clone(),
+                title: str_field(other, "title"),
+                state_name: nested_str(other, "state", "name"),
+                state_color: nested_str(other, "state", "color"),
+            };
+            match rel_type.as_str() {
+                "blocks" if seen_blocking.insert(rid.to_ascii_uppercase()) => {
+                    blocking.push(item);
+                }
+                "blocked_by" | "is_blocked_by"
+                    if seen_blocked_by.insert(rid.to_ascii_uppercase()) =>
+                {
+                    blocked_by.push(item);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for rel in extract_nodes(v.get("inverseRelations")) {
+        let rel_type = str_field(rel, "type").to_ascii_lowercase();
+        let source_issue = rel.get("issue").or_else(|| rel.get("relatedIssue"));
+        if let Some(other) = source_issue {
+            let rid = str_field(other, "identifier");
+            if rid.is_empty() {
+                continue;
+            }
+            let item = LinearRelation {
+                identifier: rid.clone(),
+                title: str_field(other, "title"),
+                state_name: nested_str(other, "state", "name"),
+                state_color: nested_str(other, "state", "color"),
+            };
+            if rel_type == "blocks" && seen_blocked_by.insert(rid.to_ascii_uppercase()) {
+                blocked_by.push(item);
+            }
+        }
+    }
+
     let children = extract_nodes(v.get("children"))
         .into_iter()
         .map(|ch| LinearSubIssue {
@@ -343,6 +420,8 @@ fn parse_linear_object(v: &Value) -> Result<LinearIssue, String> {
         branch_name: str_field(v, "branchName"),
         description: str_field(v, "description"),
         parent,
+        blocked_by,
+        blocking,
         children,
         attachments,
         comments,
@@ -567,6 +646,40 @@ pub fn extract_linked_items(
                     format!("↑ {pid}: {}", p.title),
                     "Parent",
                 );
+            }
+            for rel in &issue.blocked_by {
+                if !rel.identifier.is_empty() {
+                    let rid = rel.identifier.to_ascii_uppercase();
+                    seen_linear.insert(rid.clone());
+                    let tstr = if ws.is_empty() {
+                        rid.clone()
+                    } else {
+                        format!("https://linear.app/{ws}/issue/{rid}")
+                    };
+                    let label = if rel.state_name.is_empty() {
+                        format!("{rid} {}", rel.title)
+                    } else {
+                        format!("{rid} [{}] {}", rel.state_name, rel.title)
+                    };
+                    add(format!("lin:{rid}"), tstr, label, "BlkdBy");
+                }
+            }
+            for rel in &issue.blocking {
+                if !rel.identifier.is_empty() {
+                    let rid = rel.identifier.to_ascii_uppercase();
+                    seen_linear.insert(rid.clone());
+                    let tstr = if ws.is_empty() {
+                        rid.clone()
+                    } else {
+                        format!("https://linear.app/{ws}/issue/{rid}")
+                    };
+                    let label = if rel.state_name.is_empty() {
+                        format!("{rid} {}", rel.title)
+                    } else {
+                        format!("{rid} [{}] {}", rel.state_name, rel.title)
+                    };
+                    add(format!("lin:{rid}"), tstr, label, "Blocks");
+                }
             }
             for ch in &issue.children {
                 if !ch.identifier.is_empty() {
@@ -861,5 +974,76 @@ mod tests {
         assert_eq!(links[0].tag, "PR");
         assert_eq!(links[0].label, "PR #42 · acme/api — Fix auth race");
         assert_eq!(links[0].target, "https://github.com/acme/api/pull/42");
+    }
+
+    #[test]
+    fn parses_linear_blocking_and_blocked_by_relations() {
+        let raw = r##"{
+            "data": {
+                "issue": {
+                    "id": "u2",
+                    "identifier": "DEV-20",
+                    "title": "Ship feature",
+                    "url": "https://linear.app/acme/issue/DEV-20",
+                    "state": { "name": "Todo", "color": "#5e81ac" },
+                    "relations": {
+                        "nodes": [
+                            {
+                                "type": "blocks",
+                                "relatedIssue": {
+                                    "identifier": "DEV-25",
+                                    "title": "Enable rollout",
+                                    "state": { "name": "Backlog", "color": "#888888" }
+                                }
+                            },
+                            {
+                                "type": "related",
+                                "relatedIssue": {
+                                    "identifier": "DEV-99",
+                                    "title": "Unrelated note",
+                                    "state": { "name": "Done", "color": "#26b5ce" }
+                                }
+                            }
+                        ]
+                    },
+                    "inverseRelations": {
+                        "nodes": [
+                            {
+                                "type": "blocks",
+                                "issue": {
+                                    "identifier": "DEV-15",
+                                    "title": "Migrate schema",
+                                    "state": { "name": "In Progress", "color": "#f2c94c" }
+                                }
+                            },
+                            {
+                                "type": "duplicate",
+                                "issue": {
+                                    "identifier": "DEV-11",
+                                    "title": "Old dupe",
+                                    "state": { "name": "Canceled", "color": "#999999" }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }"##;
+        let issue = parse_linear_graphql_json(raw).unwrap();
+        assert_eq!(issue.blocked_by.len(), 1);
+        assert_eq!(issue.blocked_by[0].identifier, "DEV-15");
+        assert_eq!(issue.blocked_by[0].state_name, "In Progress");
+        assert_eq!(issue.blocking.len(), 1);
+        assert_eq!(issue.blocking[0].identifier, "DEV-25");
+        assert_eq!(issue.blocking[0].state_name, "Backlog");
+
+        let cur = Target::parse("https://linear.app/acme/issue/DEV-20", "");
+        let links =
+            extract_linked_items(&TabPayload::Linear(Box::new(issue)), &cur, &BTreeSet::new());
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].tag, "BlkdBy");
+        assert_eq!(links[0].target, "https://linear.app/acme/issue/DEV-15");
+        assert_eq!(links[1].tag, "Blocks");
+        assert_eq!(links[1].target, "https://linear.app/acme/issue/DEV-25");
     }
 }

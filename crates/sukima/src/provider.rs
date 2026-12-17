@@ -113,7 +113,13 @@ pub fn resolve_linear_token(workspace: &str) -> Option<AuthToken> {
     if !out.status.success() {
         return None;
     }
-    AuthToken::new(String::from_utf8_lossy(&out.stdout).into_owned())
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    // Guard against stub scripts in tests that ignore subcommands and print JSON/multi-word text.
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    AuthToken::new(trimmed.to_owned())
 }
 
 /// Fetch one tab's payload for `target`.
@@ -336,11 +342,23 @@ fn fetch_github_issue(target: &Target) -> Result<TabPayload, String> {
 }
 
 fn fetch_linear_issue(target: &Target) -> Result<TabPayload, String> {
-    // 1. Direct GraphQL API when `LINEAR_API_KEY` is explicitly configured (fast, zero Node).
-    if let Ok(raw_key) = std::env::var("LINEAR_API_KEY")
-        && let Some(token) = AuthToken::new(raw_key)
-    {
-        return fetch_linear_graphql(&target.linear_id, &token);
+    // 1. Prefer direct GraphQL API (using `LINEAR_API_KEY` or `linear auth token`):
+    //    faster than spawning Node/Deno CLI AND includes `relations` / `inverseRelations`
+    //    (`blocking` / `blocked by`), which `@schpet/linear-cli --json` omits.
+    if let Some(token) = resolve_linear_token(&target.linear_workspace) {
+        match fetch_linear_graphql(&target.linear_id, &token) {
+            Ok(payload) => return Ok(payload),
+            Err(gql_err) => {
+                // If `LINEAR_API_KEY` was explicitly set, surface the GraphQL error directly;
+                // otherwise fall back to `linear issue view --json` if available.
+                if std::env::var("LINEAR_API_KEY")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return Err(gql_err);
+                }
+            }
+        }
     }
 
     // 2. Fallback to `@schpet/linear-cli` (supports multi-workspace `-w`).
