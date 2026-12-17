@@ -456,7 +456,8 @@ impl AppState {
     }
 
     fn on_poll_tick(&mut self) -> Vec<Effect> {
-        if self.config.refresh_interval_secs == 0
+        let is_local_md = self.target.kind == TargetKind::MarkdownFile;
+        if (!is_local_md && self.config.refresh_interval_secs == 0)
             || !self.target.is_supported()
             || self.goto_mode
             || self.search_mode
@@ -3444,7 +3445,7 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
                 ("c / e", "Comment via $EDITOR / edit local .md"),
                 ("y", "Copy URL or path to clipboard (OSC 52)"),
                 ("o", "Open in browser or default Markdown app"),
-                ("r", "Refresh now (auto-refreshes live)"),
+                ("r", "Refresh now (local .md live-reloads every 2s)"),
                 ("?", "Toggle this shortcuts overlay"),
                 ("q / Ctrl-c", "Quit"),
             ],
@@ -3698,15 +3699,11 @@ mod tests {
     #[test]
     fn poll_tick_revalidates_silently_preserves_cache_and_updates_on_change() {
         let t1 = Target::parse("https://linear.app/acme/issue/DEV-10", "");
-        let (mut app, _) = AppState::new(
-            t1,
-            Config::default(),
-            vec![],
-            100,
-            30,
-            CellMetrics::default(),
-            0,
-        );
+        let cfg = Config {
+            refresh_interval_secs: 15,
+            ..Config::default()
+        };
+        let (mut app, _) = AppState::new(t1, cfg, vec![], 100, 30, CellMetrics::default(), 0);
 
         // Before initial fetch completes, PollTick does not pile up duplicate requests.
         assert!(app.handle(AppEvent::PollTick).is_empty());
@@ -3835,8 +3832,8 @@ mod tests {
             });
         }
 
-        // Poll Overview and deliver updated additions -> should automatically revalidate Diff & Checks.
-        let _ = app.handle(AppEvent::PollTick);
+        // Manual refresh (`r`) on Overview delivering updated additions -> automatically revalidates Diff & Checks.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('r'))));
         let effs = app.handle(AppEvent::FetchCompleted {
             epoch: 1,
             generation: 2,

@@ -90,7 +90,8 @@ pub struct Config {
     pub show_images: bool,
     /// Whether to capture SGR 1006 mouse wheel scrolling by default.
     pub mouse_wheel: bool,
-    /// Background auto-refresh interval in seconds while viewing (0 disables; clamped to 5..=3600).
+    /// Background auto-refresh interval in seconds for remote GitHub/Linear targets
+    /// (0 = manual `r` refresh by default; opt-in values clamp to 5..=3600; local `.md` always reloads every 2s).
     pub refresh_interval_secs: u64,
     /// macOS bundle ID of the fallback browser used by `SukimaOpener.app` for non-work URLs.
     pub browser_bundle: String,
@@ -118,7 +119,7 @@ impl Default for Config {
             collapse_rules: Vec::new(),
             show_images: true,
             mouse_wheel: true,
-            refresh_interval_secs: 15,
+            refresh_interval_secs: 0,
             browser_bundle: "com.google.Chrome".to_owned(),
             markdown_app_bundle: String::new(),
             terminal_bundles: vec!["com.superlogical.rex".to_owned()],
@@ -187,7 +188,7 @@ mod tests {
         assert_eq!(cfg.split_ratio, 48);
         assert!(cfg.show_images);
         assert!(cfg.mouse_wheel);
-        assert_eq!(cfg.refresh_interval_secs, 15);
+        assert_eq!(cfg.refresh_interval_secs, 0);
         assert!(cfg.ignored_prefixes().contains("HTTP"));
         assert!(cfg.is_bot_author("dependabot[bot]"));
         assert!(cfg.is_bot_author("Linear"));

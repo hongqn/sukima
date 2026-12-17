@@ -195,15 +195,14 @@ fn run_interactive(
             need_redraw = true;
         }
 
-        // Trigger silent background refresh: fast 2s local file watch for Markdown files,
-        // configured `refresh_interval_secs` for remote GitHub/Linear targets.
-        let active_interval = poll_interval.map(|iv| {
-            if app.target.kind == TargetKind::MarkdownFile {
-                iv.min(Duration::from_secs(2))
-            } else {
-                iv
-            }
-        });
+        // Trigger silent background refresh: local `.md` files always live-reload every 2s
+        // (zero network/server load); remote GitHub/Linear targets only poll when opted in
+        // via `refresh_interval_secs > 0`.
+        let active_interval = if app.target.kind == TargetKind::MarkdownFile {
+            Some(poll_interval.map_or(Duration::from_secs(2), |iv| iv.min(Duration::from_secs(2))))
+        } else {
+            poll_interval
+        };
         if active_interval.is_some_and(|iv| last_poll.elapsed() >= iv) {
             last_poll = Instant::now();
             app.set_now_unix(now_unix());

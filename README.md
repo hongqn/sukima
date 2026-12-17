@@ -23,7 +23,7 @@ Open a side-pane rift right next to your terminal or AI coding agent instead of 
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
   - **SGR 1006** mouse wheel scrolling + click-to-focus diff lines (`m` toggles for text selection)
 - **Rich PR Review, Linear & Markdown workflows**:
-  - **Full PR Review Mode**: `1` Overview, `2`/`d` interactive **Structured Diff** (line cursor, inline GitHub `reviewThreads`, multi-line `V` hunk range selection, local `[PENDING]` inline comments & thread replies via `$EDITOR`, and `R` batch **Approve / Request Changes / Comment** submit modal), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
+  - **Full PR Review Mode**: `1` Overview, `2`/`d` interactive **Structured Diff** (line cursor, inline GitHub `reviewThreads`, multi-line `V` hunk range selection, local `[PENDING]` inline comments & thread replies via `$EDITOR`, and `R` batch **Approve / Request Changes / Comment** submit modal), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, manual `r` refresh by default (zero idle API load; optional background polling via `refresh_interval_secs`), and auto-revalidation of PR Diff/Checks when Overview updates
   - **Linear Issues**: direct **GraphQL API** (via `LINEAR_API_KEY` or `linear auth token`) showing **`Blocked by`**, **`Blocking`**, **`Sub-issues`**, dedicated **`Pull Requests`** section with live PR status pills, and cycle-safe threaded comments
   - **Markdown viewer**: view local `.md` files (`sukima README.md`, `file:///.../plan.md#L15`, with **2s live-reload**, relative Kitty inline images, and `e` to edit in `$EDITOR`) and GitHub `blob/.../*.md` files (works on private repos via `gh`)
   - `[` / `]` jump between comments or review threads, `t` toggle collapsed bot/noise comments (or resolved review threads in Diff)
@@ -184,7 +184,7 @@ mux = "auto"      # auto | rex | tmux
 browser = "auto"  # auto | chrome | system
 show_images = true
 mouse_wheel = true
-refresh_interval_secs = 15  # live auto-refresh interval in seconds (0 to disable; local .md uses 2s)
+refresh_interval_secs = 0   # remote GitHub/Linear polling in seconds (0 = manual `r` refresh; local `.md` always live-reloads every 2s)
 browser_bundle = "com.google.Chrome"
 markdown_app_bundle = "com.apple.TextEdit"
 terminal_bundles = ["com.superlogical.rex"]
