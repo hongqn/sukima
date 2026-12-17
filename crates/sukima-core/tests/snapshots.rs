@@ -2,6 +2,10 @@
 
 use sukima_core::ansi::strip_ansi;
 use sukima_core::config::{CollapseRule, Config};
+use sukima_core::diff::{
+    DiffSide, PendingCommentTarget, PendingReview, ReviewComment, ReviewThread, parse_unified_diff,
+    render_diff_doc,
+};
 use sukima_core::kitty::{CellMetrics, ImageDims};
 use sukima_core::markdown::ImageSlot;
 use sukima_core::model::{
@@ -183,4 +187,58 @@ Also see https://linear.app/acme/issue/ENG-9/spec
 ";
     let links = extract_targets(screen, &ignored);
     insta::assert_json_snapshot!("extract_targets", links);
+}
+
+#[test]
+fn snapshot_diff_with_review_thread_and_pending_draft() {
+    let now = parse_iso8601_utc("2026-06-15T12:00:00Z").unwrap();
+    let raw_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,4 +10,5 @@ fn demo() {
+     let a = 1;
+-    let b = 2;
++    let b = 3;
++    let c = a + b;
+     println!(\"{b}\");
+ }
+";
+    let files = parse_unified_diff(raw_diff);
+    let threads = vec![ReviewThread {
+        id: "PRRT_1".into(),
+        path: "src/lib.rs".into(),
+        side: DiffSide::Right,
+        line: Some(13),
+        start_line: None,
+        start_side: None,
+        is_resolved: false,
+        is_outdated: false,
+        comments: vec![ReviewComment {
+            author: "alice".into(),
+            body: "Consider structured logging here.".into(),
+            created_at: "2026-06-15T11:30:00Z".into(),
+        }],
+    }];
+    let mut pending = PendingReview::default();
+    pending.add_comment(
+        PendingCommentTarget::Inline {
+            path: "src/lib.rs".into(),
+            side: DiffSide::Right,
+            line: 12,
+            start_line: Some(11),
+            start_side: Some(DiffSide::Right),
+        },
+        "Use checked arithmetic.".into(),
+        vec![],
+    );
+    let rendered = render_diff_doc(&files, &threads, &pending, 76, true, now);
+    let plain: String = rendered
+        .lines
+        .iter()
+        .map(|l| strip_ansi(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("pr_diff_review_plain", plain);
 }

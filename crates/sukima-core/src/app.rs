@@ -7,10 +7,15 @@
 //! the active view.
 
 use crate::ansi::{
-    BOLD, C_BORDER, C_CYAN, C_H3, C_MUTED, DIM, RST, bg_rgb, clip_plain, fg_rgb,
-    highlight_ansi_line, pad_ansi, slice_plain_cols, strip_ansi, visible_width, wrap_ansi_line,
+    BOLD, C_BORDER, C_CYAN, C_GREEN, C_H3, C_MUTED, C_RED, C_YELLOW, DIM, RST, bg_rgb, clip_plain,
+    fg_rgb, highlight_ansi_line, pad_ansi, pill, slice_plain_cols, strip_ansi, visible_width,
+    wrap_ansi_line,
 };
 use crate::config::Config;
+use crate::diff::{
+    DiffRowMeta, PendingCommentTarget, PendingReview, RenderedDiff, ReviewVerdict,
+    clamp_cursor_and_scroll, normalize_diff_selection, render_diff_doc,
+};
 use crate::input::{InputEvent, KeyEvent};
 use crate::kitty::{
     CLEAR_PLACEMENTS_SEQ, CellMetrics, ImageDims, SYNC_BEGIN, SYNC_END, placement_seq,
@@ -39,6 +44,7 @@ pub struct PersistedHistoryEntry {
 pub enum Overlay {
     Links { items: Vec<LinkedItem>, idx: usize },
     DiffFiles { items: Vec<DiffFile>, idx: usize },
+    Review { idx: usize },
     Help { scroll: usize },
 }
 
@@ -70,6 +76,24 @@ pub enum AppEvent {
         ok: bool,
         message: String,
     },
+    /// Completed drafting/editing a PR inline comment or thread reply in `$EDITOR`.
+    ReviewCommentDrafted {
+        draft_id: Option<u64>,
+        comment_target: PendingCommentTarget,
+        context_snippet: Vec<String>,
+        body: Option<String>,
+        cancelled: bool,
+    },
+    /// Completed editing the overall PR review summary in `$EDITOR`.
+    ReviewSummaryEdited {
+        summary: Option<String>,
+        cancelled: bool,
+    },
+    /// Completed submitting the batch PR review to GitHub.
+    ReviewSubmitted {
+        ok: bool,
+        message: String,
+    },
     /// Periodic background tick requesting a silent stale-while-revalidate refresh.
     PollTick,
 }
@@ -92,6 +116,24 @@ pub enum Effect {
     CopyClipboard(String),
     OpenBrowser(String),
     LaunchEditor(Target),
+    LaunchReviewCommentEditor {
+        target: Target,
+        draft_id: Option<u64>,
+        comment_target: PendingCommentTarget,
+        initial_body: String,
+        context_snippet: Vec<String>,
+    },
+    LaunchReviewSummaryEditor {
+        target: Target,
+        initial_summary: String,
+        verdict: ReviewVerdict,
+        pending_count: usize,
+    },
+    SubmitReview {
+        target: Target,
+        head_sha: String,
+        review: PendingReview,
+    },
     EditFile(String),
     PersistHistory(Vec<PersistedHistoryEntry>),
     SetMouse(bool),
@@ -141,10 +183,15 @@ pub struct AppState {
     pub overlay: Option<Overlay>,
     pub status_msg: String,
 
+    pub diff_cursor: usize,
+    pub diff_visual_anchor: Option<usize>,
+    pub pending_review: PendingReview,
+
     history: Vec<HistoryFrame>,
     persisted_history: Vec<PersistedHistoryEntry>,
     images: BTreeMap<String, ImageSlot>,
     rendered_cache: [Option<RenderedDoc>; 3],
+    rendered_diff: Option<RenderedDiff>,
     had_placed_images: bool,
 }
 
@@ -209,10 +256,14 @@ impl AppState {
             cwd_github_repo: None,
             overlay: None,
             status_msg: String::new(),
+            diff_cursor: 0,
+            diff_visual_anchor: None,
+            pending_review: PendingReview::default(),
             history,
             persisted_history: persisted,
             images: BTreeMap::new(),
             rendered_cache: [None, None, None],
+            rendered_diff: None,
             had_placed_images: false,
         };
 
@@ -279,6 +330,75 @@ impl AppState {
                 self.status_msg = message;
                 if ok {
                     self.refresh_tab(Tab::Overview)
+                } else {
+                    Vec::new()
+                }
+            }
+            AppEvent::ReviewCommentDrafted {
+                draft_id,
+                comment_target,
+                context_snippet,
+                body,
+                cancelled,
+            } => {
+                self.diff_visual_anchor = None;
+                if cancelled {
+                    self.status_msg = "Draft cancelled".to_owned();
+                    return Vec::new();
+                }
+                let trimmed = body.unwrap_or_default().trim().to_owned();
+                if trimmed.is_empty() {
+                    if let Some(id) = draft_id {
+                        self.pending_review.remove_comment(id);
+                        self.invalidate_diff_cache();
+                        self.status_msg = "Draft removed".to_owned();
+                    } else {
+                        self.status_msg = "Draft cancelled".to_owned();
+                    }
+                    return Vec::new();
+                }
+                if let Some(id) = draft_id {
+                    self.pending_review.update_comment(id, trimmed);
+                    self.invalidate_diff_cache();
+                    self.status_msg = "Draft updated".to_owned();
+                } else {
+                    let id =
+                        self.pending_review
+                            .add_comment(comment_target, trimmed, context_snippet);
+                    self.invalidate_diff_cache();
+                    let n = self.pending_review.comments.len();
+                    self.status_msg = format!("Pending review ({n}) · press R to submit");
+                    if self.active_tab == Tab::Diff
+                        && let Some(&row) = self.ensure_rendered_diff().draft_lines.get(&id)
+                    {
+                        self.move_diff_cursor_to(row);
+                    }
+                }
+                Vec::new()
+            }
+            AppEvent::ReviewSummaryEdited { summary, cancelled } => {
+                if !cancelled {
+                    self.pending_review.summary = summary.unwrap_or_default().trim().to_owned();
+                    self.status_msg = if self.pending_review.summary.is_empty() {
+                        "Review summary cleared".to_owned()
+                    } else {
+                        "Review summary updated".to_owned()
+                    };
+                }
+                Vec::new()
+            }
+            AppEvent::ReviewSubmitted { ok, message } => {
+                self.status_msg = message;
+                if ok {
+                    self.pending_review.clear();
+                    self.diff_visual_anchor = None;
+                    if matches!(self.overlay, Some(Overlay::Review { .. })) {
+                        self.overlay = None;
+                    }
+                    self.invalidate_diff_cache();
+                    let mut effs = self.refresh_tab(Tab::Overview);
+                    effs.extend(self.refresh_tab(Tab::Diff));
+                    effs
                 } else {
                     Vec::new()
                 }
@@ -420,6 +540,9 @@ impl AppState {
 
         self.cache[idx] = Some(payload);
         self.rendered_cache[idx] = None;
+        if tab == Tab::Diff {
+            self.rendered_diff = None;
+        }
         if had_cache && tab == self.active_tab {
             self.status_msg = "Updated".to_owned();
         } else if !had_cache
@@ -467,56 +590,121 @@ impl AppState {
         match ev {
             InputEvent::WheelDown(n) => {
                 self.scroll_by((n as isize).saturating_mul(2));
+                self.clamp_diff_cursor_into_viewport();
                 Vec::new()
             }
             InputEvent::WheelUp(n) => {
                 self.scroll_by(-((n as isize).saturating_mul(2)));
+                self.clamp_diff_cursor_into_viewport();
+                Vec::new()
+            }
+            InputEvent::Click { row, .. } => {
+                if self.is_structured_diff_active() && row >= 2 {
+                    let body_row = usize::from(row.saturating_sub(2));
+                    if body_row < body_rows {
+                        let target_line = self.scroll_pos[Tab::Diff.index()] + body_row;
+                        self.move_diff_cursor_to(target_line);
+                    }
+                }
                 Vec::new()
             }
             InputEvent::Key(key) => match key {
-                KeyEvent::Char('q' | 'Q') | KeyEvent::CtrlC => vec![Effect::Quit],
+                KeyEvent::Char('Q') | KeyEvent::CtrlC => vec![Effect::Quit],
+                KeyEvent::Char('q') => {
+                    if self.pending_review.has_unsaved_work() {
+                        let n = self.pending_review.comments.len();
+                        self.status_msg = if n > 0 {
+                            format!("{n} pending review draft(s) — R:submit or Q:discard & quit")
+                        } else {
+                            "Unsaved review summary — R:submit or Q:discard & quit".to_owned()
+                        };
+                        Vec::new()
+                    } else {
+                        vec![Effect::Quit]
+                    }
+                }
                 KeyEvent::Esc => {
-                    if !self.search_query.is_empty() {
+                    if self.diff_visual_anchor.is_some() {
+                        self.diff_visual_anchor = None;
+                        self.status_msg = "Selection cleared".to_owned();
+                        Vec::new()
+                    } else if !self.search_query.is_empty() {
                         self.search_query.clear();
                         self.search_matches.clear();
                         self.search_match_pos = None;
                         self.status_msg = "Search cleared".to_owned();
+                        Vec::new()
+                    } else if self.pending_review.has_unsaved_work() {
+                        self.status_msg =
+                            "Pending review drafts — R:submit or Q:discard & quit".to_owned();
                         Vec::new()
                     } else {
                         vec![Effect::Quit]
                     }
                 }
                 KeyEvent::Char('j') | KeyEvent::Down => {
-                    self.scroll_by(1);
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_by(1);
+                    } else {
+                        self.scroll_by(1);
+                    }
                     Vec::new()
                 }
                 KeyEvent::Char('k') | KeyEvent::Up => {
-                    self.scroll_by(-1);
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_by(-1);
+                    } else {
+                        self.scroll_by(-1);
+                    }
                     Vec::new()
                 }
                 KeyEvent::Char(' ') | KeyEvent::PgDn => {
-                    self.scroll_by(body_rows as isize);
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_by(body_rows as isize);
+                    } else {
+                        self.scroll_by(body_rows as isize);
+                    }
                     Vec::new()
                 }
                 KeyEvent::Char('b') | KeyEvent::PgUp => {
-                    self.scroll_by(-(body_rows as isize));
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_by(-(body_rows as isize));
+                    } else {
+                        self.scroll_by(-(body_rows as isize));
+                    }
                     Vec::new()
                 }
                 KeyEvent::CtrlD => {
-                    self.scroll_by(half as isize);
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_by(half as isize);
+                    } else {
+                        self.scroll_by(half as isize);
+                    }
                     Vec::new()
                 }
                 KeyEvent::CtrlU => {
-                    self.scroll_by(-(half as isize));
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_by(-(half as isize));
+                    } else {
+                        self.scroll_by(-(half as isize));
+                    }
                     Vec::new()
                 }
                 KeyEvent::Char('g') | KeyEvent::Home => {
-                    self.scroll_pos[self.active_tab.index()] = 0;
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_to(0);
+                    } else {
+                        self.scroll_pos[self.active_tab.index()] = 0;
+                    }
                     self.status_msg.clear();
                     Vec::new()
                 }
                 KeyEvent::Char('G') | KeyEvent::End => {
-                    self.scroll_pos[self.active_tab.index()] = usize::MAX / 2;
+                    if self.is_structured_diff_active() {
+                        self.move_diff_cursor_to(usize::MAX / 2);
+                    } else {
+                        self.scroll_pos[self.active_tab.index()] = usize::MAX / 2;
+                    }
                     self.status_msg.clear();
                     Vec::new()
                 }
@@ -528,13 +716,61 @@ impl AppState {
                     self.jump_comment(false);
                     Vec::new()
                 }
+                KeyEvent::Char('V') if self.is_structured_diff_active() => {
+                    if self.diff_visual_anchor.is_some() {
+                        self.diff_visual_anchor = None;
+                        self.status_msg = "Selection cleared".to_owned();
+                    } else {
+                        let cursor = self.diff_cursor;
+                        let is_code = matches!(
+                            self.ensure_rendered_diff().row_meta.get(cursor),
+                            Some(DiffRowMeta::CodeLine { .. })
+                        );
+                        if is_code {
+                            self.diff_visual_anchor = Some(cursor);
+                            self.status_msg =
+                                "Visual select: j/k to extend, c:comment, Esc:cancel".to_owned();
+                        } else {
+                            self.status_msg =
+                                "Move cursor onto a diff code line to select range".to_owned();
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyEvent::Char('x') if self.is_structured_diff_active() => {
+                    let cursor = self.diff_cursor;
+                    let draft_id = match self.ensure_rendered_diff().row_meta.get(cursor) {
+                        Some(DiffRowMeta::PendingDraft { draft_id }) => Some(*draft_id),
+                        _ => None,
+                    };
+                    if let Some(id) = draft_id {
+                        self.pending_review.remove_comment(id);
+                        self.invalidate_diff_cache();
+                        self.status_msg = "Draft removed".to_owned();
+                    } else {
+                        self.status_msg = "Move cursor onto a pending draft to delete".to_owned();
+                    }
+                    Vec::new()
+                }
+                KeyEvent::Char('R') if self.target.kind == TargetKind::GitHubPr => {
+                    self.diff_visual_anchor = None;
+                    self.overlay = Some(Overlay::Review { idx: 0 });
+                    self.status_msg.clear();
+                    Vec::new()
+                }
                 KeyEvent::Char('t') => {
                     self.hide_collapsed = !self.hide_collapsed;
                     self.invalidate_render_cache();
                     if !self.search_query.is_empty() {
                         self.recompute_search();
                     }
-                    self.status_msg = if self.hide_collapsed {
+                    self.status_msg = if self.is_structured_diff_active() {
+                        if self.hide_collapsed {
+                            "Resolved threads hidden".to_owned()
+                        } else {
+                            "Resolved threads shown".to_owned()
+                        }
+                    } else if self.hide_collapsed {
                         "Collapsed comments hidden".to_owned()
                     } else {
                         "Collapsed comments shown".to_owned()
@@ -613,13 +849,25 @@ impl AppState {
                     Vec::new()
                 }
                 KeyEvent::Backspace => self.go_back(),
-                KeyEvent::Char('c')
+                KeyEvent::Char('C')
                     if matches!(
                         self.target.kind,
                         TargetKind::GitHubPr | TargetKind::GitHubIssue | TargetKind::LinearIssue
                     ) =>
                 {
                     vec![Effect::LaunchEditor(self.target.clone())]
+                }
+                KeyEvent::Char('c')
+                    if matches!(
+                        self.target.kind,
+                        TargetKind::GitHubPr | TargetKind::GitHubIssue | TargetKind::LinearIssue
+                    ) =>
+                {
+                    if self.is_structured_diff_active() {
+                        self.start_diff_comment()
+                    } else {
+                        vec![Effect::LaunchEditor(self.target.clone())]
+                    }
                 }
                 KeyEvent::Char('e')
                     if self.target.kind == TargetKind::MarkdownFile
@@ -637,8 +885,19 @@ impl AppState {
                         Some(TabPayload::Diff { files, .. }) => files.clone(),
                         _ => Vec::new(),
                     };
-                    let doc = self.ensure_rendered(Tab::Diff);
-                    let indexed = index_diff_files(&doc.lines, &files);
+                    let indexed = if self.is_structured_diff_active() {
+                        let fl = self.ensure_rendered_diff().file_lines.clone();
+                        files
+                            .into_iter()
+                            .map(|mut df| {
+                                df.line = fl.get(&df.path).copied().unwrap_or(0);
+                                df
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        let doc = self.ensure_rendered(Tab::Diff);
+                        index_diff_files(&doc.lines, &files)
+                    };
                     if indexed.is_empty() {
                         self.status_msg = if self.loading[Tab::Diff.index()] {
                             "Diff still loading…".to_owned()
@@ -783,6 +1042,9 @@ impl AppState {
     }
 
     fn on_overlay_input(&mut self, ev: InputEvent) -> Vec<Effect> {
+        if matches!(self.overlay, Some(Overlay::Review { .. })) {
+            return self.on_review_overlay_input(ev);
+        }
         let body_rows = self.body_rows();
         match ev {
             InputEvent::Key(KeyEvent::Esc | KeyEvent::Char('q' | 'Q')) => {
@@ -867,12 +1129,14 @@ impl AppState {
                     }
                     Overlay::DiffFiles { items, idx } => {
                         if let Some(chosen) = items.get(idx) {
-                            self.scroll_pos[Tab::Diff.index()] = chosen.line.saturating_sub(1);
+                            self.scroll_pos[Tab::Diff.index()] = chosen.line;
+                            self.diff_cursor = chosen.line;
+                            self.diff_visual_anchor = None;
                             self.status_msg = chosen.path.clone();
                         }
                         Vec::new()
                     }
-                    Overlay::Help { .. } => Vec::new(),
+                    Overlay::Help { .. } | Overlay::Review { .. } => Vec::new(),
                 }
             }
             InputEvent::Key(KeyEvent::Char('o'))
@@ -899,6 +1163,153 @@ impl AppState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn on_review_overlay_input(&mut self, ev: InputEvent) -> Vec<Effect> {
+        let total_rows = 3 + self.pending_review.comments.len(); // 0:Verdict, 1:Summary, 2..2+N:Comments, 2+N:Submit
+        let cur_idx = match self.overlay {
+            Some(Overlay::Review { idx }) => idx.min(total_rows - 1),
+            _ => return Vec::new(),
+        };
+        let set_idx = |ov: &mut Option<Overlay>, next: usize| {
+            *ov = Some(Overlay::Review {
+                idx: next.min(total_rows - 1),
+            });
+        };
+
+        match ev {
+            InputEvent::Key(KeyEvent::Esc | KeyEvent::Char('q' | 'Q' | 'R')) => {
+                self.overlay = None;
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('j') | KeyEvent::Down) | InputEvent::WheelDown(_) => {
+                set_idx(&mut self.overlay, (cur_idx + 1) % total_rows);
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('k') | KeyEvent::Up) | InputEvent::WheelUp(_) => {
+                set_idx(&mut self.overlay, (cur_idx + total_rows - 1) % total_rows);
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('1')) => {
+                self.pending_review.verdict = ReviewVerdict::Comment;
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('2')) => {
+                self.pending_review.verdict = ReviewVerdict::Approve;
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('3')) => {
+                self.pending_review.verdict = ReviewVerdict::RequestChanges;
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('l') | KeyEvent::Right | KeyEvent::Tab) => {
+                self.pending_review.verdict = self.pending_review.verdict.next();
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('h') | KeyEvent::Left) => {
+                self.pending_review.verdict = self.pending_review.verdict.prev();
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char(' ')) if cur_idx == 0 => {
+                self.pending_review.verdict = self.pending_review.verdict.next();
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('s')) => vec![Effect::LaunchReviewSummaryEditor {
+                target: self.target.clone(),
+                initial_summary: self.pending_review.summary.clone(),
+                verdict: self.pending_review.verdict,
+                pending_count: self.pending_review.comments.len(),
+            }],
+            InputEvent::Key(KeyEvent::Char('e')) => {
+                if cur_idx == 1 {
+                    vec![Effect::LaunchReviewSummaryEditor {
+                        target: self.target.clone(),
+                        initial_summary: self.pending_review.summary.clone(),
+                        verdict: self.pending_review.verdict,
+                        pending_count: self.pending_review.comments.len(),
+                    }]
+                } else if cur_idx >= 2 && cur_idx < 2 + self.pending_review.comments.len() {
+                    let c = &self.pending_review.comments[cur_idx - 2];
+                    vec![Effect::LaunchReviewCommentEditor {
+                        target: self.target.clone(),
+                        draft_id: Some(c.id),
+                        comment_target: c.target.clone(),
+                        initial_body: c.body.clone(),
+                        context_snippet: c.context_snippet.clone(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            InputEvent::Key(KeyEvent::Char('d' | 'x')) => {
+                if cur_idx >= 2 && cur_idx < 2 + self.pending_review.comments.len() {
+                    let id = self.pending_review.comments[cur_idx - 2].id;
+                    self.pending_review.remove_comment(id);
+                    self.invalidate_diff_cache();
+                    let next_total = 3 + self.pending_review.comments.len();
+                    self.overlay = Some(Overlay::Review {
+                        idx: cur_idx.min(next_total - 1),
+                    });
+                    self.status_msg = "Draft removed".to_owned();
+                } else if cur_idx == 1 && !self.pending_review.summary.is_empty() {
+                    self.pending_review.summary.clear();
+                    self.status_msg = "Summary cleared".to_owned();
+                }
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('D')) => {
+                self.pending_review.clear();
+                self.invalidate_diff_cache();
+                self.overlay = Some(Overlay::Review { idx: 0 });
+                self.status_msg = "Discarded all pending drafts".to_owned();
+                Vec::new()
+            }
+            InputEvent::Key(KeyEvent::Char('S')) => self.submit_review_effects(),
+            InputEvent::Key(KeyEvent::Enter) => {
+                if cur_idx == 0 {
+                    self.pending_review.verdict = self.pending_review.verdict.next();
+                    Vec::new()
+                } else if cur_idx == 1 {
+                    vec![Effect::LaunchReviewSummaryEditor {
+                        target: self.target.clone(),
+                        initial_summary: self.pending_review.summary.clone(),
+                        verdict: self.pending_review.verdict,
+                        pending_count: self.pending_review.comments.len(),
+                    }]
+                } else if cur_idx >= 2 && cur_idx < 2 + self.pending_review.comments.len() {
+                    let id = self.pending_review.comments[cur_idx - 2].id;
+                    self.overlay = None;
+                    self.active_tab = Tab::Diff;
+                    if let Some(&row) = self.ensure_rendered_diff().draft_lines.get(&id) {
+                        self.move_diff_cursor_to(row);
+                    }
+                    Vec::new()
+                } else {
+                    self.submit_review_effects()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn submit_review_effects(&mut self) -> Vec<Effect> {
+        if self.pending_review.verdict == ReviewVerdict::Comment
+            && self.pending_review.summary.trim().is_empty()
+            && self.pending_review.comments.is_empty()
+        {
+            self.status_msg = "Add a summary/comment or select APPROVE".to_owned();
+            return Vec::new();
+        }
+        let head_sha = match &self.cache[Tab::Diff.index()] {
+            Some(TabPayload::Diff { head_sha, .. }) => head_sha.clone(),
+            _ => String::new(),
+        };
+        self.status_msg = "Submitting review…".to_owned();
+        vec![Effect::SubmitReview {
+            target: self.target.clone(),
+            head_sha,
+            review: self.pending_review.clone(),
+        }]
     }
 
     fn select_tab(&mut self, tab: Tab) -> Vec<Effect> {
@@ -932,6 +1343,10 @@ impl AppState {
         self.cache = [None, None, None];
         self.loading = [false, false, false];
         self.rendered_cache = [None, None, None];
+        self.rendered_diff = None;
+        self.diff_cursor = 0;
+        self.diff_visual_anchor = None;
+        self.pending_review.clear();
         self.scroll_pos = [0, 0, 0];
         self.search_query.clear();
         self.search_matches.clear();
@@ -968,6 +1383,10 @@ impl AppState {
         self.cache = [None, None, None];
         self.loading = [false, false, false];
         self.rendered_cache = [None, None, None];
+        self.rendered_diff = None;
+        self.diff_cursor = 0;
+        self.diff_visual_anchor = None;
+        self.pending_review.clear();
         self.search_query.clear();
         self.search_matches.clear();
         self.search_match_pos = None;
@@ -1021,6 +1440,176 @@ impl AppState {
 
     fn invalidate_render_cache(&mut self) {
         self.rendered_cache = [None, None, None];
+        self.rendered_diff = None;
+    }
+
+    fn invalidate_diff_cache(&mut self) {
+        self.rendered_cache[Tab::Diff.index()] = None;
+        self.rendered_diff = None;
+    }
+
+    fn is_structured_diff_active(&self) -> bool {
+        self.target.kind == TargetKind::GitHubPr
+            && self.active_tab == Tab::Diff
+            && matches!(
+                &self.cache[Tab::Diff.index()],
+                Some(TabPayload::Diff { parsed_files, .. }) if !parsed_files.is_empty()
+            )
+    }
+
+    fn ensure_rendered_diff(&mut self) -> &RenderedDiff {
+        if self.rendered_diff.is_none() {
+            let cols = usize::from(self.cols);
+            let rdiff = match &self.cache[Tab::Diff.index()] {
+                Some(TabPayload::Diff {
+                    parsed_files,
+                    threads,
+                    ..
+                }) if !parsed_files.is_empty() => render_diff_doc(
+                    parsed_files,
+                    threads,
+                    &self.pending_review,
+                    cols,
+                    self.hide_collapsed,
+                    self.now_unix,
+                ),
+                _ => RenderedDiff::default(),
+            };
+            self.rendered_diff = Some(rdiff);
+        }
+        self.rendered_diff
+            .as_ref()
+            .unwrap_or_else(|| unreachable!())
+    }
+
+    fn move_diff_cursor_by(&mut self, delta: isize) {
+        let next = (self.diff_cursor as isize).saturating_add(delta).max(0) as usize;
+        self.move_diff_cursor_to(next);
+    }
+
+    fn move_diff_cursor_to(&mut self, target_row: usize) {
+        let total = self.ensure_rendered_diff().lines.len();
+        let body_rows = self.body_rows();
+        let (c, top) = clamp_cursor_and_scroll(
+            target_row,
+            self.scroll_pos[Tab::Diff.index()],
+            total,
+            body_rows,
+        );
+        self.diff_cursor = c;
+        self.scroll_pos[Tab::Diff.index()] = top;
+        if self.diff_visual_anchor.is_none() {
+            self.status_msg.clear();
+        }
+    }
+
+    fn clamp_diff_cursor_into_viewport(&mut self) {
+        if !self.is_structured_diff_active() {
+            return;
+        }
+        let total = self.ensure_rendered_diff().lines.len();
+        if total == 0 {
+            self.diff_cursor = 0;
+            self.scroll_pos[Tab::Diff.index()] = 0;
+            return;
+        }
+        let body_rows = self.body_rows();
+        let max_top = total.saturating_sub(body_rows);
+        let top = self.scroll_pos[Tab::Diff.index()].min(max_top);
+        self.scroll_pos[Tab::Diff.index()] = top;
+        let max_vis = (top + body_rows.saturating_sub(1)).min(total - 1);
+        if self.diff_cursor < top {
+            self.diff_cursor = top;
+        } else if self.diff_cursor > max_vis {
+            self.diff_cursor = max_vis;
+        }
+    }
+
+    fn start_diff_comment(&mut self) -> Vec<Effect> {
+        let cursor = self.diff_cursor;
+        let anchor = self.diff_visual_anchor;
+        let row_meta = self.ensure_rendered_diff().row_meta.clone();
+
+        if anchor.is_none()
+            && let Some(meta) = row_meta.get(cursor)
+        {
+            match meta {
+                DiffRowMeta::PendingDraft { draft_id } => {
+                    if let Some(existing) = self
+                        .pending_review
+                        .comments
+                        .iter()
+                        .find(|c| c.id == *draft_id)
+                        .cloned()
+                    {
+                        return vec![Effect::LaunchReviewCommentEditor {
+                            target: self.target.clone(),
+                            draft_id: Some(existing.id),
+                            comment_target: existing.target,
+                            initial_body: existing.body,
+                            context_snippet: existing.context_snippet,
+                        }];
+                    }
+                }
+                DiffRowMeta::ReviewThread {
+                    thread_id,
+                    path,
+                    side,
+                    line,
+                    reply_to_author,
+                } => {
+                    let snippet = match &self.cache[Tab::Diff.index()] {
+                        Some(TabPayload::Diff { threads, .. }) => threads
+                            .iter()
+                            .find(|t| t.id == *thread_id)
+                            .and_then(|t| t.comments.last())
+                            .map(|c| {
+                                c.body
+                                    .lines()
+                                    .take(6)
+                                    .map(|l| format!("@{}: {l}", c.author))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    return vec![Effect::LaunchReviewCommentEditor {
+                        target: self.target.clone(),
+                        draft_id: None,
+                        comment_target: PendingCommentTarget::ThreadReply {
+                            thread_id: thread_id.clone(),
+                            path: path.clone(),
+                            side: *side,
+                            line: *line,
+                            reply_to_author: reply_to_author.clone(),
+                        },
+                        initial_body: String::new(),
+                        context_snippet: snippet,
+                    }];
+                }
+                _ => {}
+            }
+        }
+
+        match normalize_diff_selection(&row_meta, anchor, cursor) {
+            Ok(sel) => vec![Effect::LaunchReviewCommentEditor {
+                target: self.target.clone(),
+                draft_id: None,
+                comment_target: PendingCommentTarget::Inline {
+                    path: sel.path,
+                    side: sel.side,
+                    line: sel.line,
+                    start_line: sel.start_line,
+                    start_side: sel.start_side,
+                },
+                initial_body: String::new(),
+                context_snippet: sel.context_snippet,
+            }],
+            Err(msg) => {
+                self.status_msg = msg;
+                Vec::new()
+            }
+        }
     }
 
     fn ensure_rendered(&mut self, tab: Tab) -> &RenderedDoc {
@@ -1047,7 +1636,24 @@ impl AppState {
                 Some(TabPayload::Markdown(md)) => render_markdown_doc(md, ctx, |u| {
                     self.images.get(u).copied().unwrap_or(ImageSlot::Loading)
                 }),
-                Some(TabPayload::Diff { rendered, .. }) => wrap_text_doc(rendered, cols),
+                Some(TabPayload::Diff {
+                    rendered,
+                    parsed_files,
+                    ..
+                }) => {
+                    if !parsed_files.is_empty() {
+                        let rd = self.ensure_rendered_diff().clone();
+                        RenderedDoc {
+                            lines: rd.lines,
+                            comment_lines: rd.comment_lines,
+                            hidden_count: rd.hidden_resolved,
+                            placements: Vec::new(),
+                            referenced_images: Vec::new(),
+                        }
+                    } else {
+                        wrap_text_doc(rendered, cols)
+                    }
+                }
                 Some(TabPayload::Text(text)) => wrap_text_doc(text, cols),
                 None => RenderedDoc::default(),
             };
@@ -1128,6 +1734,26 @@ impl AppState {
             self.status_msg = "No comments".to_owned();
             return;
         }
+        if self.is_structured_diff_active() {
+            let cur = self.diff_cursor;
+            if forward {
+                if let Some((i, &ln)) = clines.iter().enumerate().find(|(_, ln)| **ln > cur) {
+                    self.move_diff_cursor_to(ln);
+                    self.status_msg = format!("Thread {}/{}", i + 1, clines.len());
+                } else {
+                    self.status_msg = "Last thread".to_owned();
+                }
+            } else if let Some((i, &ln)) =
+                clines.iter().enumerate().rev().find(|(_, ln)| **ln < cur)
+            {
+                self.move_diff_cursor_to(ln);
+                self.status_msg = format!("Thread {}/{}", i + 1, clines.len());
+            } else {
+                self.move_diff_cursor_to(0);
+                self.status_msg = "Top".to_owned();
+            }
+            return;
+        }
         let cur = self.scroll_pos[tab.index()];
         if forward {
             if let Some((i, &ln)) = clines.iter().enumerate().find(|(_, ln)| **ln > cur + 1) {
@@ -1159,52 +1785,14 @@ impl AppState {
         let tab_idx = tab.index();
 
         let is_loading = self.loading[tab_idx] && self.cache[tab_idx].is_none();
+        let diff_cursor_active = self.is_structured_diff_active();
 
-        let (lines, top, pct, placements, hidden_count) =
-            if matches!(self.overlay, Some(Overlay::Help { .. })) {
-                // Keep the underlying page visible (dimmed) behind the floating help modal.
-                let (bg_lines, bg_top, hidden_count) = if is_loading {
-                    (
-                        vec![
-                            String::new(),
-                            format!(
-                                "  {C_CYAN}Loading {} ({})…{RST}",
-                                self.target.title,
-                                tab.label()
-                            ),
-                        ],
-                        0usize,
-                        0usize,
-                    )
-                } else {
-                    let doc = self.ensure_rendered(tab).clone();
-                    let max_top = doc.lines.len().saturating_sub(body_rows);
-                    let t = self.scroll_pos[tab_idx].min(max_top);
-                    self.scroll_pos[tab_idx] = t;
-                    (doc.lines, t, doc.hidden_count)
-                };
-                let scroll = match &mut self.overlay {
-                    Some(Overlay::Help { scroll }) => scroll,
-                    _ => unreachable!(),
-                };
-                let (modal_frame, pct) =
-                    compose_help_modal(&bg_lines, bg_top, cols, body_rows, scroll);
-                (modal_frame, 0usize, pct, Vec::new(), hidden_count)
-            } else if let Some(ov) = &mut self.overlay {
-                let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
-                let sel_line = sel_idx + 2;
-                let top = if sel_line >= body_rows {
-                    (sel_line + 3).saturating_sub(body_rows)
-                } else {
-                    0
-                };
-                let pct = if total > 0 {
-                    format!("{}/{total}", sel_idx + 1)
-                } else {
-                    String::new()
-                };
-                (ov_lines, top, pct, Vec::new(), 0usize)
-            } else if is_loading {
+        let (lines, top, pct, placements, hidden_count) = if matches!(
+            self.overlay,
+            Some(Overlay::Help { .. } | Overlay::Review { .. })
+        ) {
+            // Keep the underlying page visible (dimmed) behind floating Help / Review modals.
+            let (bg_lines, bg_top, hidden_count) = if is_loading {
                 (
                     vec![
                         String::new(),
@@ -1215,12 +1803,82 @@ impl AppState {
                         ),
                     ],
                     0usize,
-                    String::new(),
-                    Vec::new(),
                     0usize,
                 )
             } else {
                 let doc = self.ensure_rendered(tab).clone();
+                let max_top = doc.lines.len().saturating_sub(body_rows);
+                let t = self.scroll_pos[tab_idx].min(max_top);
+                self.scroll_pos[tab_idx] = t;
+                (doc.lines, t, doc.hidden_count)
+            };
+            match &mut self.overlay {
+                Some(Overlay::Help { scroll }) => {
+                    let (modal_frame, pct) =
+                        compose_help_modal(&bg_lines, bg_top, cols, body_rows, scroll);
+                    (modal_frame, 0usize, pct, Vec::new(), hidden_count)
+                }
+                Some(Overlay::Review { idx }) => {
+                    let (modal_frame, pct) = compose_review_modal(
+                        &bg_lines,
+                        bg_top,
+                        cols,
+                        body_rows,
+                        &self.pending_review,
+                        *idx,
+                        &self.status_msg,
+                    );
+                    (modal_frame, 0usize, pct, Vec::new(), hidden_count)
+                }
+                _ => unreachable!(),
+            }
+        } else if let Some(ov) = &mut self.overlay {
+            let (ov_lines, sel_idx, total) = render_overlay(ov, cols);
+            let sel_line = sel_idx + 2;
+            let top = if sel_line >= body_rows {
+                (sel_line + 3).saturating_sub(body_rows)
+            } else {
+                0
+            };
+            let pct = if total > 0 {
+                format!("{}/{total}", sel_idx + 1)
+            } else {
+                String::new()
+            };
+            (ov_lines, top, pct, Vec::new(), 0usize)
+        } else if is_loading {
+            (
+                vec![
+                    String::new(),
+                    format!(
+                        "  {C_CYAN}Loading {} ({})…{RST}",
+                        self.target.title,
+                        tab.label()
+                    ),
+                ],
+                0usize,
+                String::new(),
+                Vec::new(),
+                0usize,
+            )
+        } else {
+            let doc = self.ensure_rendered(tab).clone();
+            let (top, pct) = if diff_cursor_active {
+                let (c, t) = clamp_cursor_and_scroll(
+                    self.diff_cursor,
+                    self.scroll_pos[tab_idx],
+                    doc.lines.len(),
+                    body_rows,
+                );
+                self.diff_cursor = c;
+                self.scroll_pos[tab_idx] = t;
+                let pct = if doc.lines.len() <= body_rows {
+                    "ALL".to_owned()
+                } else {
+                    format!("{}%", (t + body_rows) * 100 / doc.lines.len().max(1))
+                };
+                (t, pct)
+            } else {
                 let max_top = doc.lines.len().saturating_sub(body_rows);
                 let top = self.scroll_pos[tab_idx].min(max_top);
                 self.scroll_pos[tab_idx] = top;
@@ -1229,8 +1887,10 @@ impl AppState {
                 } else {
                     format!("{}%", (top + body_rows) * 100 / doc.lines.len().max(1))
                 };
-                (doc.lines, top, pct, doc.placements, doc.hidden_count)
+                (top, pct)
             };
+            (doc.lines, top, pct, doc.placements, doc.hidden_count)
+        };
 
         let back_hint = if self.history.is_empty() {
             String::new()
@@ -1254,7 +1914,33 @@ impl AppState {
                         }
                     })
                     .collect();
-            format!(" {}{back_hint}   {}", self.target.title, tabs_lbl.join(" "))
+            let rev_badge = if self.pending_review.has_unsaved_work() {
+                let n = self.pending_review.comments.len();
+                if n > 0 {
+                    format!("  [R:Review {n}]")
+                } else {
+                    "  [R:Review*]".to_owned()
+                }
+            } else {
+                String::new()
+            };
+            let res_hint = if tab == Tab::Diff && hidden_count > 0 {
+                format!(
+                    "  [t:{} {hidden_count}]",
+                    if self.hide_collapsed {
+                        "hidden"
+                    } else {
+                        "shown"
+                    }
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                " {}{back_hint}   {}{rev_badge}{res_hint}",
+                self.target.title,
+                tabs_lbl.join(" ")
+            )
         } else {
             let col_hint = if hidden_count > 0 {
                 format!(
@@ -1311,11 +1997,22 @@ impl AppState {
                     " j/k:Select  Enter:Open  o:Browser  Esc/q:Cancel".to_owned()
                 }
                 Overlay::DiffFiles { .. } => " j/k:Select  Enter:Jump  Esc/q:Cancel".to_owned(),
+                Overlay::Review { .. } => {
+                    " j/k:Nav  1/2/3/h/l:Verdict  e:Edit  d:Del  S:Submit  D:Discard  Esc:Close"
+                        .to_owned()
+                }
             }
         } else {
             let left = match self.target.kind {
+                TargetKind::GitHubPr if diff_cursor_active => {
+                    if self.diff_visual_anchor.is_some() {
+                        " VISUAL: j/k:Extend  c:Comment range  Esc/V:Cancel"
+                    } else {
+                        " j/k:Line c:Inline/Reply V:Range x:Del R:Review f:Files [/]:Thread t:Res ?:Help"
+                    }
+                }
                 TargetKind::GitHubPr => {
-                    " 1:View 2:Diff 3:Chk f:Files /:Find l:Links O:Go c:Cmt o:Web ?:Help q:Quit"
+                    " 1:View 2:Diff 3:Chk R:Review f:Files /:Find l:Links O:Go c:Cmt o:Web ?:Help"
                 }
                 TargetKind::LinearIssue => {
                     " [/]:Cmt t:Fold /:Find l:Links O:Go c:Cmt i:Img m:Mouse o:Web ?:Help q:Quit"
@@ -1374,10 +2071,34 @@ impl AppState {
         buf.push_str(RST);
         buf.push_str("\r\n");
 
+        let visual_range = if diff_cursor_active {
+            self.diff_visual_anchor
+                .map(|a| (a.min(self.diff_cursor), a.max(self.diff_cursor)))
+        } else {
+            None
+        };
+
         for row in 0..body_rows {
             let li = top + row;
             buf.push_str("\x1b[2K");
             if let Some(ln) = lines.get(li) {
+                if !is_loading && self.overlay.is_none() && diff_cursor_active {
+                    if li == self.diff_cursor {
+                        buf.push_str(&bg_rgb(67, 76, 94));
+                        buf.push_str(BOLD);
+                        buf.push_str(C_CYAN);
+                        buf.push_str("▸ ");
+                        buf.push_str(RST);
+                    } else if visual_range.is_some_and(|(lo, hi)| li >= lo && li <= hi) {
+                        buf.push_str(&bg_rgb(59, 66, 82));
+                        buf.push_str(BOLD);
+                        buf.push_str(C_YELLOW);
+                        buf.push_str("┃ ");
+                        buf.push_str(RST);
+                    } else {
+                        buf.push_str("  ");
+                    }
+                }
                 if !is_loading && self.overlay.is_none() && !self.search_query.is_empty() {
                     buf.push_str(&highlight_ansi_line(ln, &self.search_query));
                 } else {
@@ -1465,6 +2186,7 @@ fn render_overlay(ov: &Overlay, cols: usize) -> (Vec<String>, usize, usize) {
             items.len(),
         ),
         Overlay::Help { .. } => (" Keyboard Shortcuts  (?/Esc/q:Close)", 0, 0),
+        Overlay::Review { .. } => (" Submit Pull Request Review", 0, 0),
     };
     lines.push(format!("{BOLD}{C_CYAN}{title}{RST}"));
     lines.push(format!("{C_BORDER}{}{RST}", "─".repeat(cols)));
@@ -1508,9 +2230,244 @@ fn render_overlay(ov: &Overlay, cols: usize) -> (Vec<String>, usize, usize) {
                 }
             }
         }
-        Overlay::Help { .. } => {}
+        Overlay::Help { .. } | Overlay::Review { .. } => {}
     }
     (lines, sel_idx, total)
+}
+
+/// Composite a centered floating rounded-box PR Review modal (with drop shadow) over the
+/// dimmed underlying document lines.
+fn compose_review_modal(
+    bg_lines: &[String],
+    bg_top: usize,
+    cols: usize,
+    body_rows: usize,
+    review: &PendingReview,
+    selected_idx: usize,
+    status_msg: &str,
+) -> (Vec<String>, String) {
+    let modal_bg = bg_rgb(32, 38, 50);
+    let sel_bg = bg_rgb(59, 72, 96);
+    let shadow_bg = bg_rgb(14, 17, 23);
+    let border_fg = fg_rgb(235, 203, 139);
+    let title_fg = fg_rgb(245, 247, 250);
+    let dim_bg_fg = fg_rgb(76, 86, 106);
+
+    let box_w = cols.saturating_sub(6).clamp(36.min(cols), 78.min(cols));
+    let inner_w = box_w.saturating_sub(4).max(12);
+
+    let total_items = 3 + review.comments.len();
+    let sel = selected_idx.min(total_items.saturating_sub(1));
+
+    let mut content: Vec<(String, bool)> = Vec::new();
+
+    // Row 0: Verdict selector
+    let verdict_row = {
+        let mk = |v: ReviewVerdict, hex: &str, rgb: (u8, u8, u8)| {
+            if review.verdict == v {
+                pill(v.label(), Some(hex), rgb)
+            } else {
+                format!("{C_MUTED} {} {RST}", v.label())
+            }
+        };
+        let row_bg = if sel == 0 { &sel_bg } else { &modal_bg };
+        format!(
+            "{row_bg}{BOLD}Verdict:{RST}{row_bg}  {}  {}  {}{RST}{row_bg}",
+            mk(ReviewVerdict::Comment, "#5e81ac", (94, 129, 172)),
+            mk(ReviewVerdict::Approve, "#a3be8c", (163, 190, 140)),
+            mk(ReviewVerdict::RequestChanges, "#bf616a", (191, 97, 106)),
+        )
+    };
+    content.push((verdict_row, sel == 0));
+
+    // Row 1: Summary body
+    let summary_preview = if review.summary.trim().is_empty() {
+        format!("{DIM}{C_MUTED}(empty — press e or Enter to write in $EDITOR){RST}")
+    } else {
+        let first = review.summary.lines().next().unwrap_or("");
+        let more = review.summary.lines().count().saturating_sub(1);
+        if more > 0 {
+            format!("{first} {C_MUTED}(+{more} lines){RST}")
+        } else {
+            first.to_owned()
+        }
+    };
+    let sum_bg = if sel == 1 { &sel_bg } else { &modal_bg };
+    content.push((
+        format!("{sum_bg}{BOLD}Summary:{RST}{sum_bg}  {summary_preview}{RST}{sum_bg}"),
+        sel == 1,
+    ));
+
+    content.push((
+        format!("{modal_bg}{C_BORDER}{}{RST}{modal_bg}", "─".repeat(inner_w)),
+        false,
+    ));
+
+    // Header for pending comments
+    let inline_n = review.inline_count();
+    let reply_n = review.reply_count();
+    content.push((
+        format!(
+            "{modal_bg}{BOLD}{C_CYAN}Pending Drafts ({}){RST}{modal_bg}  {C_MUTED}({inline_n} inline, {reply_n} replies){RST}{modal_bg}",
+            review.comments.len()
+        ),
+        false,
+    ));
+
+    if review.comments.is_empty() {
+        content.push((
+            format!(
+                "{modal_bg}  {DIM}{C_MUTED}(None yet — switch to Diff tab and press c on any line){RST}{modal_bg}"
+            ),
+            false,
+        ));
+    } else {
+        for (i, c) in review.comments.iter().enumerate() {
+            let is_sel = sel == 2 + i;
+            let row_bg = if is_sel { &sel_bg } else { &modal_bg };
+            let kind_lbl = match c.target {
+                PendingCommentTarget::Inline { .. } => format!("{C_YELLOW}[INLINE]{RST}{row_bg}"),
+                PendingCommentTarget::ThreadReply { .. } => {
+                    format!("{C_CYAN}[REPLY ]{RST}{row_bg}")
+                }
+            };
+            let loc = c.location_label();
+            let preview = c.body.lines().next().unwrap_or("");
+            let mark = if is_sel { "▸" } else { " " };
+            content.push((
+                format!(
+                    "{row_bg}{BOLD}{C_CYAN}{mark}{RST}{row_bg} {kind_lbl} {BOLD}{loc}{RST}{row_bg}  {C_MUTED}{preview}{RST}{row_bg}"
+                ),
+                is_sel,
+            ));
+        }
+    }
+
+    content.push((String::new(), false));
+
+    // Submit button row
+    let submit_idx = 2 + review.comments.len();
+    let is_submit = sel == submit_idx;
+    let sub_bg = if is_submit { &sel_bg } else { &modal_bg };
+    let btn_color = match review.verdict {
+        ReviewVerdict::Approve => (C_GREEN, "#a3be8c", (163, 190, 140)),
+        ReviewVerdict::RequestChanges => (C_RED, "#bf616a", (191, 97, 106)),
+        ReviewVerdict::Comment => (C_CYAN, "#88c0d0", (136, 192, 208)),
+    };
+    let btn = if is_submit {
+        pill(
+            &format!("Submit Review ({})", review.verdict.label()),
+            Some(btn_color.1),
+            btn_color.2,
+        )
+    } else {
+        format!(
+            "{}{BOLD}[ Submit Review ({}) ]{RST}",
+            btn_color.0,
+            review.verdict.label()
+        )
+    };
+    content.push((
+        format!("{sub_bg}  {btn}  {C_MUTED}(or press S){RST}{sub_bg}"),
+        is_submit,
+    ));
+
+    if !status_msg.is_empty() {
+        content.push((
+            format!("{modal_bg}  {C_YELLOW}{status_msg}{RST}{modal_bg}"),
+            false,
+        ));
+    }
+
+    let max_box_h = body_rows.saturating_sub(2).max(6.min(body_rows));
+    let box_h = (content.len() + 2).min(max_box_h).max(6.min(body_rows));
+    let inner_h = box_h.saturating_sub(2);
+
+    // Ensure selected row stays visible inside modal scroll window.
+    let sel_content_row = content.iter().position(|(_, s)| *s).unwrap_or(0);
+    let top = if sel_content_row >= inner_h {
+        (sel_content_row + 1).saturating_sub(inner_h)
+    } else {
+        0
+    };
+
+    let box_x = cols.saturating_sub(box_w) / 2;
+    let box_y = body_rows.saturating_sub(box_h) / 2;
+
+    let title_lbl = " Pull Request Review ";
+    let top_fill = box_w.saturating_sub(3 + visible_width(title_lbl));
+    let top_border = format!(
+        "{modal_bg}{border_fg}╭─{BOLD}{title_fg}{title_lbl}{RST}{modal_bg}{border_fg}{}╮{RST}",
+        "─".repeat(top_fill)
+    );
+
+    let left_hint = " 1/2/3:Verdict  e:Edit  d:Del  S:Submit  Esc:Close ";
+    let bot_border = if box_w >= 5 + visible_width(left_hint) {
+        let mid = box_w - 4 - visible_width(left_hint);
+        format!(
+            "{modal_bg}{border_fg}╰─{C_MUTED}{left_hint}{border_fg}{}─╯{RST}",
+            "─".repeat(mid)
+        )
+    } else {
+        format!(
+            "{modal_bg}{border_fg}╰{}╯{RST}",
+            "─".repeat(box_w.saturating_sub(2))
+        )
+    };
+
+    let mut out = Vec::with_capacity(body_rows);
+    for row in 0..body_rows {
+        let bg_plain = bg_lines
+            .get(bg_top + row)
+            .map(|l| strip_ansi(l))
+            .unwrap_or_default();
+
+        if row >= box_y && row < box_y + box_h {
+            let local_r = row - box_y;
+            let modal_row = if local_r == 0 {
+                top_border.clone()
+            } else if local_r + 1 == box_h {
+                bot_border.clone()
+            } else {
+                let (line, is_sel) = content
+                    .get(top + local_r - 1)
+                    .map(|(s, b)| (s.as_str(), *b))
+                    .unwrap_or(("", false));
+                let fill_bg = if is_sel { &sel_bg } else { &modal_bg };
+                let padded = pad_ansi(line, inner_w, fill_bg);
+                format!("{modal_bg}{border_fg}│ {RST}{fill_bg}{padded}{modal_bg}{border_fg} │{RST}")
+            };
+
+            let left_bg = slice_plain_cols(&bg_plain, 0, box_x);
+            let has_r_shadow = local_r > 0 && box_x + box_w < cols;
+            let r_start = box_x + box_w + usize::from(has_r_shadow);
+            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
+            let r_shadow = if has_r_shadow {
+                format!("{shadow_bg} {RST}")
+            } else {
+                String::new()
+            };
+
+            out.push(format!(
+                "{DIM}{dim_bg_fg}{left_bg}{RST}{modal_row}{r_shadow}{DIM}{dim_bg_fg}{right_bg}{RST}"
+            ));
+        } else if row == box_y + box_h && box_x + 1 < cols {
+            let sh_x = box_x + 1;
+            let sh_w = box_w.min(cols.saturating_sub(sh_x));
+            let left_bg = slice_plain_cols(&bg_plain, 0, sh_x);
+            let r_start = sh_x + sh_w;
+            let right_bg = slice_plain_cols(&bg_plain, r_start, cols.saturating_sub(r_start));
+            out.push(format!(
+                "{DIM}{dim_bg_fg}{left_bg}{RST}{shadow_bg}{}{RST}{DIM}{dim_bg_fg}{right_bg}{RST}",
+                " ".repeat(sh_w)
+            ));
+        } else {
+            let full_bg = slice_plain_cols(&bg_plain, 0, cols);
+            out.push(format!("{DIM}{dim_bg_fg}{full_bg}{RST}"));
+        }
+    }
+
+    (out, format!("{}/{}", sel + 1, total_items))
 }
 
 /// Composite a centered floating rounded-box help modal (with drop shadow) over the
@@ -1651,10 +2608,16 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
             ],
         ),
         (
-            "PR Tabs & Diff",
+            "PR Tabs, Diff & Review",
             &[
                 ("1 / 2 (d) / 3", "PR tabs: Overview / Diff / Checks"),
                 ("f", "Changed files overlay (PR Diff)"),
+                ("j/k / click", "Move diff line cursor"),
+                ("V", "Toggle multi-line range selection (Diff)"),
+                ("c / x", "Add/reply/edit inline draft / delete draft"),
+                ("C", "Post top-level PR comment (from Diff)"),
+                ("R", "Open Review modal (Approve/ReqChg/Submit)"),
+                ("] / [ / t", "Jump review threads / toggle resolved"),
             ],
         ),
         (
@@ -2135,5 +3098,202 @@ mod tests {
         // `?` again toggles Help overlay closed.
         let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('?'))));
         assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn pr_diff_inline_review_batch_workflow() {
+        use crate::diff::{
+            DiffSide, PendingCommentTarget, ReviewComment, ReviewThread, ReviewVerdict,
+            parse_unified_diff,
+        };
+        use crate::model::parse_diff_files;
+
+        let raw_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,4 +10,5 @@ fn demo() {
+     let a = 1;
+-    let b = 2;
++    let b = 3;
++    let c = a + b;
+     println!(\"{b}\");
+ }
+";
+        let files = parse_diff_files(raw_diff);
+        let parsed_files = parse_unified_diff(raw_diff);
+        let threads = vec![ReviewThread {
+            id: "PRRT_99".into(),
+            path: "src/lib.rs".into(),
+            side: DiffSide::Right,
+            line: Some(13),
+            start_line: None,
+            start_side: None,
+            is_resolved: false,
+            is_outdated: false,
+            comments: vec![ReviewComment {
+                author: "alice".into(),
+                body: "Consider tracing here".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            }],
+        }];
+
+        let t1 = Target::parse("https://github.com/acme/api/pull/42", "");
+        let (mut app, _) = AppState::new(
+            t1,
+            Config::default(),
+            vec![],
+            90,
+            28,
+            CellMetrics::default(),
+            1_767_225_660,
+        );
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Diff,
+            result: Ok(TabPayload::Diff {
+                rendered: raw_diff.into(),
+                files,
+                parsed_files,
+                head_sha: "deadbeef".into(),
+                threads,
+            }),
+        });
+
+        // Switch to Diff tab (`2`).
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+        assert_eq!(app.active_tab, Tab::Diff);
+
+        // Locate row for RIGHT line 11 (`+    let b = 3;`).
+        let r11 = app
+            .ensure_rendered_diff()
+            .row_meta
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    DiffRowMeta::CodeLine {
+                        side: DiffSide::Right,
+                        line: 11,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        app.move_diff_cursor_to(r11);
+
+        // Start multi-line visual selection (`V`), extend 1 line down (`j`), press `c`.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('V'))));
+        assert_eq!(app.diff_visual_anchor, Some(r11));
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('j'))));
+        let effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('c'))));
+        let Some(Effect::LaunchReviewCommentEditor {
+            draft_id: None,
+            comment_target,
+            context_snippet,
+            ..
+        }) = effs.into_iter().next()
+        else {
+            panic!("expected LaunchReviewCommentEditor");
+        };
+        assert_eq!(
+            comment_target,
+            PendingCommentTarget::Inline {
+                path: "src/lib.rs".into(),
+                side: DiffSide::Right,
+                line: 12,
+                start_line: Some(11),
+                start_side: Some(DiffSide::Right),
+            }
+        );
+
+        // Editor returns drafted inline comment.
+        let _ = app.handle(AppEvent::ReviewCommentDrafted {
+            draft_id: None,
+            comment_target,
+            context_snippet,
+            body: Some("Avoid magic constants".into()),
+            cancelled: false,
+        });
+        assert_eq!(app.pending_review.comments.len(), 1);
+        assert!(app.diff_visual_anchor.is_none());
+
+        // `q` refuses to silently discard pending drafts; header shows `[R:Review 1]`.
+        let quit_effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('q'))));
+        assert!(quit_effs.is_empty());
+        let plain = strip_ansi(&app.render_frame(|_| None));
+        assert!(plain.contains("[R:Review 1]"));
+        assert!(plain.contains("Avoid magic constants"));
+
+        // Jump to existing thread via `]` and queue a reply via `c`.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char(']'))));
+        let reply_effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('c'))));
+        let Some(Effect::LaunchReviewCommentEditor {
+            draft_id: None,
+            comment_target: reply_target,
+            context_snippet: reply_snip,
+            ..
+        }) = reply_effs.into_iter().next()
+        else {
+            panic!("expected LaunchReviewCommentEditor for thread reply");
+        };
+        assert!(matches!(
+            reply_target,
+            PendingCommentTarget::ThreadReply { ref thread_id, .. } if thread_id == "PRRT_99"
+        ));
+        let _ = app.handle(AppEvent::ReviewCommentDrafted {
+            draft_id: None,
+            comment_target: reply_target,
+            context_snippet: reply_snip,
+            body: Some("Good catch, will add tracing".into()),
+            cancelled: false,
+        });
+        assert_eq!(app.pending_review.comments.len(), 2);
+
+        // Open Review modal (`R`), choose Approve (`2`), set summary, and submit (`S`).
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('R'))));
+        assert_eq!(app.overlay, Some(Overlay::Review { idx: 0 }));
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+        assert_eq!(app.pending_review.verdict, ReviewVerdict::Approve);
+
+        let modal_plain = strip_ansi(&app.render_frame(|_| None));
+        assert!(modal_plain.contains("Pull Request Review"));
+        assert!(modal_plain.contains("Pending Drafts (2)"));
+
+        let _ = app.handle(AppEvent::ReviewSummaryEdited {
+            summary: Some("LGTM with two minor notes".into()),
+            cancelled: false,
+        });
+        let sub_effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('S'))));
+        assert!(sub_effs.iter().any(|e| matches!(
+            e,
+            Effect::SubmitReview { head_sha, review, .. }
+                if head_sha == "deadbeef"
+                && review.verdict == ReviewVerdict::Approve
+                && review.comments.len() == 2
+                && review.summary == "LGTM with two minor notes"
+        )));
+
+        // Submission completes -> clears drafts, closes modal, refreshes Overview + Diff.
+        let done_effs = app.handle(AppEvent::ReviewSubmitted {
+            ok: true,
+            message: "Review submitted (APPROVE · 1 inline · 1 replies)".into(),
+        });
+        assert!(app.overlay.is_none());
+        assert!(!app.pending_review.has_unsaved_work());
+        assert!(done_effs.iter().any(|e| matches!(
+            e,
+            Effect::FetchTab {
+                tab: Tab::Overview,
+                ..
+            }
+        )));
+        assert!(
+            done_effs
+                .iter()
+                .any(|e| matches!(e, Effect::FetchTab { tab: Tab::Diff, .. }))
+        );
     }
 }

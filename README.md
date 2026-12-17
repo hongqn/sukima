@@ -21,7 +21,7 @@ Open a side-pane rift right next to your terminal or AI coding agent instead of 
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
   - **SGR 1006** mouse wheel scrolling with trackpad burst coalescing (`m` toggles for text selection)
 - **Rich PR, Issue & Markdown workflows**:
-  - PR tabs: `1` Overview, `2`/`d` Diff (via `delta` when installed), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
+  - PR tabs: `1` Overview, `2`/`d` interactive **Diff & Review** (line cursor, inline review threads, multi-line `V` range selection, batch pending review drafts, and `R` Approve / Request Changes / Comment submit modal), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, plus **live auto-refresh** (stale-while-revalidate, zero flicker, auto-updates PR Diff/Checks when commits or state change)
   - **Markdown viewer**: view local `.md` files (`sukima README.md`, `file:///.../plan.md#L15`, with **2s live-reload**, relative Kitty inline images, and `e` to edit in `$EDITOR`) and GitHub `blob/.../*.md` files (works on private repos via `gh`)
   - `f` changed-files jump overlay in Diff view
   - `[` / `]` jump between comments, `/` search (`n`/`N`), `t` toggle configurable collapsible bot/noise comments, `?` floating shortcuts modal
@@ -88,11 +88,13 @@ sukima doctor
 | `]` / `[` | Next / previous comment |
 | `1` / `2` (`d`) / `3` | PR tabs: Overview / Diff / Checks |
 | `f` | Changed files jump overlay (PR Diff) |
+| `V` / `c` / `x` / `C` (Diff) | Multi-line range select / add-reply-edit inline draft / delete draft / top-level PR comment |
+| `R` (PR) | Open Review modal (`1`/`2`/`3`: Comment/Approve/Request Changes, `e`: edit, `d`: delete, `S`: submit) |
 | `/` / `n` / `N` / `Esc` | Search / next / prev / clear |
 | `O` / `:` / `Ctrl-k` | Jump directly to any Linear issue (`DEV-123`, `123`), GitHub PR/Issue (`#42`, `PR#42`, `issue#42`, `owner/repo!42`), `.md` file, or URL |
 | `l` / `Backspace` | Open linked Issue / PR / `.md` in-place / go back |
 | `c` / `e` | Post comment via `$EDITOR` / edit local `.md` file via `$EDITOR` |
-| `t` | Toggle collapsed bot/noise comments |
+| `t` | Toggle collapsed bot/noise comments (or resolved review threads in PR Diff) |
 | `i` / `m` | Toggle inline Kitty images / mouse wheel |
 | `y` / `o` / `r` / `?` / `q` | Copy URL (OSC 52) / open browser / refresh / shortcuts help / quit |
 

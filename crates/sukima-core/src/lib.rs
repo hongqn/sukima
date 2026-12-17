@@ -8,6 +8,7 @@
 pub mod ansi;
 pub mod app;
 pub mod config;
+pub mod diff;
 pub mod input;
 pub mod kitty;
 pub mod markdown;

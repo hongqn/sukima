@@ -5,7 +5,7 @@
 //! synchronized output + Kitty Graphics Protocol.
 
 use crate::browser::{find_bin, open_in_browser};
-use crate::provider::{fetch_image_png, fetch_tab, post_comment};
+use crate::provider::{fetch_image_png, fetch_tab, post_comment, submit_github_review};
 use crate::tty_size::terminal_geometry;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sukima_core::ansi::osc52_copy_seq;
 use sukima_core::app::{AppEvent, AppState, Effect, PersistedHistoryEntry};
 use sukima_core::config::Config;
+use sukima_core::diff::{DiffSide, PendingCommentTarget, ReviewVerdict};
 use sukima_core::input::InputParser;
 use sukima_core::kitty::{
     CLEAR_ALL_IMAGES_SEQ, CLEAR_PLACEMENTS_SEQ, CellMetrics, encode_transmit_png,
@@ -380,6 +381,65 @@ fn dispatch_effects(
                 last_frame.clear();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::CommentPosted { ok, message }));
             }
+            Effect::LaunchReviewCommentEditor {
+                target,
+                draft_id,
+                comment_target,
+                initial_body,
+                context_snippet,
+            } => {
+                let (body, cancelled) = run_editor_review_comment(
+                    &target,
+                    &comment_target,
+                    &initial_body,
+                    &context_snippet,
+                    app.mouse_enabled,
+                    stdout,
+                );
+                last_frame.clear();
+                let _ = tx.send(RuntimeMsg::App(AppEvent::ReviewCommentDrafted {
+                    draft_id,
+                    comment_target,
+                    context_snippet,
+                    body,
+                    cancelled,
+                }));
+            }
+            Effect::LaunchReviewSummaryEditor {
+                target,
+                initial_summary,
+                verdict,
+                pending_count,
+            } => {
+                let (summary, cancelled) = run_editor_review_summary(
+                    &target,
+                    &initial_summary,
+                    verdict,
+                    pending_count,
+                    app.mouse_enabled,
+                    stdout,
+                );
+                last_frame.clear();
+                let _ = tx.send(RuntimeMsg::App(AppEvent::ReviewSummaryEdited {
+                    summary,
+                    cancelled,
+                }));
+            }
+            Effect::SubmitReview {
+                target,
+                head_sha,
+                review,
+            } => {
+                let tx_clone = tx.clone();
+                thread::spawn(move || {
+                    let (ok, message) = match submit_github_review(&target, &head_sha, &review) {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, err.chars().take(80).collect()),
+                    };
+                    let _ =
+                        tx_clone.send(RuntimeMsg::App(AppEvent::ReviewSubmitted { ok, message }));
+                });
+            }
             Effect::EditFile(path) => {
                 let (ok, message) = run_editor_file(&path, app.mouse_enabled, stdout);
                 last_frame.clear();
@@ -493,6 +553,147 @@ fn run_editor_comment(
         Ok(()) => (true, "Comment posted!".to_owned()),
         Err(e) => (false, e.chars().take(60).collect()),
     }
+}
+
+fn run_editor_template(
+    initial: &str,
+    header_comments: &[String],
+    mouse_enabled: bool,
+    stdout: &mut std::io::Stdout,
+) -> (Option<String>, bool) {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
+        .or_else(|| find_bin("nvim"))
+        .or_else(|| find_bin("vim"))
+        .or_else(|| find_bin("vi"));
+    let Some(editor) = editor else {
+        return (None, true);
+    };
+
+    let tmp_path = std::env::temp_dir().join(format!("sukima-review-{}.md", std::process::id()));
+    let mut template = String::new();
+    if !initial.is_empty() {
+        template.push_str(initial);
+        if !template.ends_with('\n') {
+            template.push('\n');
+        }
+    }
+    template.push('\n');
+    for line in header_comments {
+        let safe = line.replace("-->", "-- >");
+        template.push_str(&format!("<!-- {safe} -->\n"));
+    }
+    template.push_str(
+        "<!-- Lines starting with <!-- are stripped. Leave empty to cancel/remove. -->\n",
+    );
+
+    if std::fs::write(&tmp_path, template).is_err() {
+        return (None, true);
+    }
+
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = write!(
+        stdout,
+        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}\x1b[?25h\x1b[?1049l"
+    )
+    .and_then(|()| stdout.flush());
+
+    let status = Command::new(&editor).arg(&tmp_path).status();
+
+    let _ = crossterm::terminal::enable_raw_mode();
+    let mouse_seq = if mouse_enabled {
+        "\x1b[?1000h\x1b[?1006h"
+    } else {
+        ""
+    };
+    let _ = write!(stdout, "\x1b[?1049h\x1b[2J{mouse_seq}").and_then(|()| stdout.flush());
+
+    let raw = std::fs::read_to_string(&tmp_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp_path);
+    if !status.is_ok_and(|s| s.success()) {
+        return (None, true);
+    }
+    let body: String = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("<!--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned();
+    (Some(body), false)
+}
+
+fn run_editor_review_comment(
+    target: &Target,
+    comment_target: &PendingCommentTarget,
+    initial_body: &str,
+    context_snippet: &[String],
+    mouse_enabled: bool,
+    stdout: &mut std::io::Stdout,
+) -> (Option<String>, bool) {
+    let mut header = Vec::new();
+    match comment_target {
+        PendingCommentTarget::Inline {
+            path,
+            side,
+            line,
+            start_line,
+            ..
+        } => {
+            let range = match start_line {
+                Some(s) if *s != *line => format!("L{s}-L{line}"),
+                _ => format!("L{line}"),
+            };
+            let side_s = if *side == DiffSide::Left {
+                "LEFT/OLD"
+            } else {
+                "RIGHT/NEW"
+            };
+            header.push(format!(
+                "Pending inline comment on {} · {path}:{range} ({side_s})",
+                target.title
+            ));
+        }
+        PendingCommentTarget::ThreadReply {
+            path,
+            line,
+            reply_to_author,
+            ..
+        } => {
+            let ln = line.map_or_else(String::new, |l| format!(":L{l}"));
+            header.push(format!(
+                "Pending reply to @{reply_to_author} on {} · {path}{ln}",
+                target.title
+            ));
+        }
+    }
+    if !context_snippet.is_empty() {
+        header.push("Context:".to_owned());
+        for s in context_snippet {
+            header.push(format!("  {s}"));
+        }
+    }
+    run_editor_template(initial_body, &header, mouse_enabled, stdout)
+}
+
+fn run_editor_review_summary(
+    target: &Target,
+    initial_summary: &str,
+    verdict: ReviewVerdict,
+    pending_count: usize,
+    mouse_enabled: bool,
+    stdout: &mut std::io::Stdout,
+) -> (Option<String>, bool) {
+    let header = vec![
+        format!("Overall PR review summary for {}", target.title),
+        format!(
+            "Verdict: {} · {pending_count} pending inline draft(s)",
+            verdict.label()
+        ),
+    ];
+    run_editor_template(initial_summary, &header, mouse_enabled, stdout)
 }
 
 struct TerminalGuard;

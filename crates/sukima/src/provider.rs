@@ -5,11 +5,15 @@
 use crate::browser::find_bin;
 use image::ImageReader;
 use image::imageops::FilterType;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use sukima_core::ansi::clean_pty_text;
 use sukima_core::config::Config;
+use sukima_core::diff::{
+    PendingCommentTarget, PendingReview, ReviewThread, build_github_review_rest_body,
+    github_review_threads_graphql_query, parse_github_review_threads_json, parse_unified_diff,
+};
 use sukima_core::kitty::ImageDims;
 use sukima_core::model::{
     GH_ISSUE_FIELDS, GH_PR_FIELDS, MarkdownDoc, Tab, TabPayload, linear_comment_graphql_body,
@@ -269,8 +273,15 @@ fn fetch_github_pr(target: &Target, tab: Tab, cols: u16) -> Result<TabPayload, S
                 return Ok(TabPayload::Text("(Empty diff)".to_owned()));
             }
             let files = parse_diff_files(&raw_diff);
-            let rendered = pipe_through_delta(&raw_diff, cols).unwrap_or(raw_diff);
-            Ok(TabPayload::Diff { rendered, files })
+            let parsed_files = parse_unified_diff(&raw_diff);
+            let (head_sha, threads) = fetch_github_review_threads(&gh, target).unwrap_or_default();
+            Ok(TabPayload::Diff {
+                rendered: raw_diff,
+                files,
+                parsed_files,
+                head_sha,
+                threads,
+            })
         }
         Tab::Checks => {
             let out = Command::new(&gh)
@@ -296,28 +307,129 @@ fn fetch_github_pr(target: &Target, tab: Tab, cols: u16) -> Result<TabPayload, S
     }
 }
 
-fn pipe_through_delta(diff_text: &str, cols: u16) -> Option<String> {
-    let delta = find_bin("delta")?;
-    let mut child = Command::new(delta)
-        .args([
-            "--paging=never",
-            &format!("--width={}", cols.max(40)),
-            "--line-numbers",
-        ])
-        .env("CLICOLOR_FORCE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(diff_text.as_bytes());
+fn fetch_github_review_threads(gh: &str, target: &Target) -> Option<(String, Vec<ReviewThread>)> {
+    let number = target.number?;
+    if target.owner.is_empty() || target.repo.is_empty() {
+        return None;
     }
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() && !out.stdout.is_empty() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = Command::new(gh)
+        .args([
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={}", github_review_threads_graphql_query()),
+            "-f",
+            &format!("owner={}", target.owner),
+            "-f",
+            &format!("repo={}", target.repo),
+            "-F",
+            &format!("number={number}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_github_review_threads_json(&String::from_utf8_lossy(&out.stdout)).ok()
+}
+
+/// Submit a batch GitHub Pull Request review (new inline comments + overall verdict/summary)
+/// and any queued thread replies.
+pub fn submit_github_review(
+    target: &Target,
+    head_sha: &str,
+    review: &PendingReview,
+) -> Result<String, String> {
+    if target.kind != TargetKind::GitHubPr {
+        return Err("Reviews are only supported on GitHub PRs".to_owned());
+    }
+    let number = target
+        .number
+        .ok_or_else(|| "Missing PR number".to_owned())?;
+    if target.owner.is_empty() || target.repo.is_empty() {
+        return Err("Missing PR owner/repo".to_owned());
+    }
+    let gh = find_bin("gh").ok_or_else(|| "gh CLI not found".to_owned())?;
+
+    // 1. Post queued replies to existing review threads via GraphQL.
+    const REPLY_MUTATION: &str = r#"
+mutation SukimaReviewReply($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+    comment { id }
+  }
+}
+"#;
+    let mut replies_posted = 0usize;
+    for comment in &review.comments {
+        if let PendingCommentTarget::ThreadReply { thread_id, .. } = &comment.target {
+            let out = Command::new(&gh)
+                .args([
+                    "api",
+                    "graphql",
+                    "-f",
+                    &format!("query={REPLY_MUTATION}"),
+                    "-f",
+                    &format!("threadId={thread_id}"),
+                    "-f",
+                    &format!("body={}", comment.body),
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("gh reply failed: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(format!("Reply failed: {err}"));
+            }
+            replies_posted += 1;
+        }
+    }
+
+    // 2. Submit the review batch (verdict + summary + new inline comments) via REST.
+    let inline_n = review.inline_count();
+    if let Some(payload) = build_github_review_rest_body(head_sha, review) {
+        let tmp = std::env::temp_dir().join(format!("sukima-review-{}.json", std::process::id()));
+        let serialized = serde_json::to_string(&payload)
+            .map_err(|e| format!("Failed to serialize review: {e}"))?;
+        std::fs::write(&tmp, serialized)
+            .map_err(|e| format!("Failed to write temp review: {e}"))?;
+        let endpoint = format!(
+            "repos/{}/{}/pulls/{number}/reviews",
+            target.owner, target.repo
+        );
+        let out = Command::new(&gh)
+            .args([
+                "api",
+                "--method",
+                "POST",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "--input",
+                &tmp.to_string_lossy(),
+                &endpoint,
+            ])
+            .stdin(Stdio::null())
+            .output();
+        let _ = std::fs::remove_file(&tmp);
+        let out = out.map_err(|e| format!("gh review submit failed: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            return Err(format!("Review failed: {detail}"));
+        }
+        let mut parts = vec![review.verdict.label().to_owned()];
+        if inline_n > 0 {
+            parts.push(format!("{inline_n} inline"));
+        }
+        if replies_posted > 0 {
+            parts.push(format!("{replies_posted} replies"));
+        }
+        Ok(format!("Review submitted ({})", parts.join(" · ")))
+    } else if replies_posted > 0 {
+        Ok(format!("Posted {replies_posted} review thread reply(s)"))
     } else {
-        None
+        Err("Nothing to submit".to_owned())
     }
 }
 

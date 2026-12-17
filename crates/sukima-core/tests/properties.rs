@@ -6,6 +6,10 @@ use sukima_core::ansi::{
     visible_width, wrap_ansi_line,
 };
 use sukima_core::config::Config;
+use sukima_core::diff::{
+    DiffSide, PendingReview, clamp_cursor_and_scroll, normalize_line_endpoints, parse_unified_diff,
+    render_diff_doc,
+};
 use sukima_core::input::InputParser;
 use sukima_core::kitty::{CellMetrics, ImageDims, calc_cell_box, encode_transmit_chunks};
 use sukima_core::model::LinearComment;
@@ -279,5 +283,58 @@ proptest! {
     ) {
         let sliced = slice_plain_cols(&text, start, width);
         prop_assert_eq!(visible_width(&sliced), width);
+    }
+
+    /// `parse_unified_diff` + `render_diff_doc` never panic on arbitrary fuzz strings and
+    /// preserve exact `lines.len() == row_meta.len()` alignment.
+    #[test]
+    fn diff_parse_and_render_never_panic_and_align_metadata(
+        raw in "(\n|diff --git a/x b/x|@@ -1,2 +1,2 @@|\\+foo|-bar| ctx|\\PC){0,40}",
+        width in 30usize..120,
+    ) {
+        let files = parse_unified_diff(&raw);
+        let rendered = render_diff_doc(&files, &[], &PendingReview::default(), width, true, 0);
+        prop_assert_eq!(rendered.lines.len(), rendered.row_meta.len());
+    }
+
+    /// `normalize_line_endpoints` always guarantees `end_line >= 1` and `start_line < end_line`.
+    #[test]
+    fn diff_line_endpoints_always_strictly_ordered(
+        s1_left in any::<bool>(),
+        l1 in any::<u32>(),
+        s2_left in any::<bool>(),
+        l2 in any::<u32>(),
+    ) {
+        let s1 = if s1_left { DiffSide::Left } else { DiffSide::Right };
+        let s2 = if s2_left { DiffSide::Left } else { DiffSide::Right };
+        let (start_side, start_line, _end_side, end_line) = normalize_line_endpoints(s1, l1, s2, l2);
+        prop_assert!(end_line >= 1);
+        match (start_side, start_line) {
+            (Some(_), Some(sl)) => {
+                prop_assert!(sl >= 1);
+                prop_assert!(sl < end_line);
+            }
+            (None, None) => {}
+            _ => prop_assert!(false, "start_side and start_line must match"),
+        }
+    }
+
+    /// `clamp_cursor_and_scroll` always keeps cursor within bounds and visible in viewport.
+    #[test]
+    fn diff_cursor_and_scroll_always_visible(
+        cursor in 0usize..500,
+        scroll in 0usize..500,
+        total in 0usize..300,
+        rows in 0usize..80,
+    ) {
+        let (c, top) = clamp_cursor_and_scroll(cursor, scroll, total, rows);
+        if total == 0 {
+            prop_assert_eq!((c, top), (0, 0));
+        } else {
+            let eff_rows = rows.max(1);
+            prop_assert!(c < total);
+            prop_assert!(c >= top);
+            prop_assert!(c < top + eff_rows);
+        }
     }
 }

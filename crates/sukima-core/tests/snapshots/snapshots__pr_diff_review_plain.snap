@@ -1,0 +1,21 @@
+---
+source: crates/sukima-core/tests/snapshots.rs
+expression: plain
+---
+╭────────────────────────────────────────────────────────────────────────╮
+│ src/lib.rs  +2 -1                                                      │
+╰────────────────────────────────────────────────────────────────────────╯
+  @@ -10,4 +10,5 @@ fn demo() {                                           
+  10   10       let a = 1;
+  11      -     let b = 2;                                                
+       11 +     let b = 3;                                                
+       12 +     let c = a + b;                                            
+  ╭─  PENDING  src/lib.rs:L11-L12 ───────────────────────────────────╮
+  │ Use checked arithmetic.                                          │
+  ╰─ c:edit  x:delete  R:submit review ──────────────────────────────╯
+  12   13       println!("{b}");
+  ╭─ Review thread (L13) ────────────────────────────────────────────╮
+  │ @alice  30m ago                                                  │
+  │ Consider structured logging here.                                │
+  ╰─ c:reply ────────────────────────────────────────────────────────╯
+  13   14   }

@@ -13,6 +13,9 @@ pub enum KeyEvent {
     Backspace,
     Up,
     Down,
+    Left,
+    Right,
+    Tab,
     Home,
     End,
     PgUp,
@@ -30,6 +33,7 @@ pub enum InputEvent {
     Key(KeyEvent),
     WheelUp(u16),
     WheelDown(u16),
+    Click { col: u16, row: u16 },
 }
 
 /// Hard upper bound on internal byte buffer to prevent unbounded growth on malformed streams.
@@ -101,6 +105,10 @@ impl InputParser {
             0x7f | 0x08 => {
                 self.buf.remove(0);
                 return PopResult::Event(InputEvent::Key(KeyEvent::Backspace));
+            }
+            0x09 => {
+                self.buf.remove(0);
+                return PopResult::Event(InputEvent::Key(KeyEvent::Tab));
             }
             0x0d | 0x0a => {
                 self.buf.remove(0);
@@ -208,10 +216,12 @@ impl InputParser {
         for i in 3..scan_lim {
             let b = self.buf[i];
             if b == b'M' || b == b'm' {
+                let is_press = b == b'M';
                 let body = self.buf[3..i].to_vec();
                 self.buf.drain(..=i);
-                if let Some(btn) = parse_sgr_button(&body) {
+                if let Some((btn, col, row)) = parse_sgr_mouse(&body) {
                     return match btn {
+                        0 if is_press => PopResult::Event(InputEvent::Click { col, row }),
                         64 => PopResult::Event(InputEvent::WheelUp(1)),
                         65 => PopResult::Event(InputEvent::WheelDown(1)),
                         _ => PopResult::Ignored,
@@ -255,6 +265,8 @@ fn decode_csi(seq: &[u8]) -> PopResult {
     match seq {
         b"A" => PopResult::Event(InputEvent::Key(KeyEvent::Up)),
         b"B" => PopResult::Event(InputEvent::Key(KeyEvent::Down)),
+        b"C" => PopResult::Event(InputEvent::Key(KeyEvent::Right)),
+        b"D" => PopResult::Event(InputEvent::Key(KeyEvent::Left)),
         b"H" | b"1~" => PopResult::Event(InputEvent::Key(KeyEvent::Home)),
         b"F" | b"4~" => PopResult::Event(InputEvent::Key(KeyEvent::End)),
         b"5~" => PopResult::Event(InputEvent::Key(KeyEvent::PgUp)),
@@ -263,16 +275,16 @@ fn decode_csi(seq: &[u8]) -> PopResult {
     }
 }
 
-fn parse_sgr_button(body: &[u8]) -> Option<u16> {
+fn parse_sgr_mouse(body: &[u8]) -> Option<(u16, u16, u16)> {
     let s = core::str::from_utf8(body).ok()?;
     let mut parts = s.split(';');
     let btn = parts.next()?.parse::<u16>().ok()?;
-    let _x = parts.next()?.parse::<u16>().ok()?;
-    let _y = parts.next()?.parse::<u16>().ok()?;
+    let col = parts.next()?.parse::<u16>().ok()?;
+    let row = parts.next()?.parse::<u16>().ok()?;
     if parts.next().is_some() {
         return None;
     }
-    Some(btn)
+    Some((btn, col, row))
 }
 
 fn coalesce_wheel_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
@@ -357,6 +369,20 @@ mod tests {
             vec![
                 InputEvent::Key(KeyEvent::CtrlK),
                 InputEvent::Key(KeyEvent::CtrlW),
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_left_right_tab_and_mouse_click() {
+        let mut p = InputParser::new();
+        assert_eq!(
+            p.feed(b"\x1b[D\x1b[C\t\x1b[<0;12;8M\x1b[<0;12;8m"),
+            vec![
+                InputEvent::Key(KeyEvent::Left),
+                InputEvent::Key(KeyEvent::Right),
+                InputEvent::Key(KeyEvent::Tab),
+                InputEvent::Click { col: 12, row: 8 },
             ]
         );
     }

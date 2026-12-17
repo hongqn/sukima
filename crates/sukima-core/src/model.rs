@@ -2,6 +2,7 @@
 //! GraphQL queries/mutations, diff file indexing, and linked-item extraction.
 
 use crate::ansi::strip_ansi;
+use crate::diff::{ParsedDiffFile, ReviewThread};
 use crate::target::{
     Target, TargetKind, extract_branch_linear_ids, extract_targets, parse_target_ws_hint,
 };
@@ -154,6 +155,9 @@ pub enum TabPayload {
     Diff {
         rendered: String,
         files: Vec<DiffFile>,
+        parsed_files: Vec<ParsedDiffFile>,
+        head_sha: String,
+        threads: Vec<ReviewThread>,
     },
     Text(String),
 }
