@@ -8,8 +8,8 @@
 
 use crate::ansi::{
     BOLD, C_BORDER, C_CYAN, C_GREEN, C_H3, C_MUTED, C_PURPLE, C_RED, C_YELLOW, DIM, RST, bg_rgb,
-    fg_rgb, fit_ansi, highlight_ansi_line, pill, slice_plain_cols, strip_ansi, styled_width,
-    wrap_ansi_line,
+    fg_rgb, fit_ansi, highlight_ansi_line, is_valid_osc7501_app, osc2_title_seq,
+    osc7501_status_seq, pill, slice_plain_cols, strip_ansi, styled_width, wrap_ansi_line,
 };
 use crate::config::Config;
 use crate::diff::{
@@ -293,6 +293,78 @@ impl AppState {
     /// `PR#123` / `issue#123` jumps work even while viewing a Linear issue.
     pub fn set_cwd_github_repo(&mut self, repo: Option<(String, String)>) {
         self.cwd_github_repo = repo;
+    }
+
+    /// Build the dynamic OSC 7501 (Rex Program Status Protocol) sequence for the current
+    /// target, active tab, and loading state. Returns `None` when disabled (`mode = "off"`)
+    /// or when the configured `app` identifier is empty/invalid.
+    #[must_use]
+    pub fn rex_status_seq(&self) -> Option<String> {
+        let mode = self.config.rex_icons.mode.trim();
+        if mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let app_id = if mode.is_empty() || mode.eq_ignore_ascii_case("auto") {
+            match self.target.kind {
+                TargetKind::GitHubPr if self.active_tab == Tab::Diff => {
+                    self.config.rex_icons.diff.trim()
+                }
+                TargetKind::GitHubPr | TargetKind::GitHubIssue => {
+                    self.config.rex_icons.github.trim()
+                }
+                TargetKind::LinearIssue => self.config.rex_icons.linear.trim(),
+                TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
+                    self.config.rex_icons.markdown.trim()
+                }
+                TargetKind::Unknown => self.config.rex_icons.fallback.trim(),
+            }
+        } else {
+            mode
+        };
+        if !is_valid_osc7501_app(app_id) {
+            return None;
+        }
+        let idx = self.active_tab.index();
+        let state = if self.loading[idx] && self.cache[idx].is_none() {
+            "working"
+        } else {
+            "idle"
+        };
+        Some(osc7501_status_seq(state, Some(app_id)))
+    }
+
+    /// Build a sanitized OSC 2 terminal window/tab title sequence for the current target.
+    #[must_use]
+    pub fn terminal_title_seq(&self) -> String {
+        let title = match self.cache[Tab::Overview.index()].as_ref() {
+            Some(TabPayload::GitHub(item)) => {
+                if item.kind == TargetKind::GitHubPr {
+                    format!("⎇ PR #{} · {}", item.number, item.title)
+                } else {
+                    format!("● #{} · {}", item.number, item.title)
+                }
+            }
+            Some(TabPayload::Linear(issue)) => {
+                format!("◈ {} · {}", issue.identifier, issue.title)
+            }
+            Some(TabPayload::Markdown(doc)) => format!("▤ {}", doc.title),
+            _ => match self.target.kind {
+                TargetKind::GitHubPr => format!("⎇ {}", self.target.title),
+                TargetKind::GitHubIssue => format!("● {}", self.target.title),
+                TargetKind::LinearIssue => {
+                    if self.target.linear_id.is_empty() {
+                        format!("◈ {}", self.target.title)
+                    } else {
+                        format!("◈ {}", self.target.linear_id)
+                    }
+                }
+                TargetKind::MarkdownFile | TargetKind::GitHubMarkdown => {
+                    format!("▤ {}", self.target.title)
+                }
+                TargetKind::Unknown => self.target.title.clone(),
+            },
+        };
+        osc2_title_seq(&title)
     }
 
     /// Process a single event and emit all side effects to run in the shell.
@@ -4475,5 +4547,144 @@ index 1111111..2222222 100644
                 strip_ansi(ln)
             );
         }
+    }
+
+    #[test]
+    fn dynamic_rex_status_and_osc2_title_track_target_tab_and_loading() {
+        // 1. GitHub PR starts loading Overview -> working + app=github.
+        let pr = Target::parse("https://github.com/acme/api/pull/42", "");
+        let (mut app, _) = AppState::new(
+            pr,
+            Config::default(),
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        assert_eq!(
+            app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=working:app=github\x1b\\")
+        );
+        assert_eq!(app.terminal_title_seq(), "\x1b]2;⎇ PR #42 · acme/api\x1b\\");
+
+        // Once Overview finishes loading -> idle + app=github, title includes PR title.
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Overview,
+            result: Ok(TabPayload::GitHub(Box::new(crate::model::GitHubItem {
+                kind: TargetKind::GitHubPr,
+                number: 42,
+                title: "Refactor parser".into(),
+                url: "https://github.com/acme/api/pull/42".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                author: "alice".into(),
+                created_at: String::new(),
+                review_decision: String::new(),
+                base_ref: "main".into(),
+                head_ref: "feat/parser".into(),
+                additions: 10,
+                deletions: 2,
+                changed_files: 1,
+                labels: vec![],
+                body: String::new(),
+                timeline: vec![],
+            }))),
+        });
+        assert_eq!(
+            app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=idle:app=github\x1b\\")
+        );
+        assert_eq!(
+            app.terminal_title_seq(),
+            "\x1b]2;⎇ PR #42 · Refactor parser\x1b\\"
+        );
+
+        // Switch to Diff tab (loading) -> working + app=hunk; loaded -> idle + app=hunk.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+        assert_eq!(
+            app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=working:app=hunk\x1b\\")
+        );
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: Tab::Diff,
+            result: Ok(TabPayload::Diff {
+                rendered: String::new(),
+                files: vec![],
+                parsed_files: vec![],
+                head_sha: "abc".into(),
+                threads: vec![],
+            }),
+        });
+        assert_eq!(
+            app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=idle:app=hunk\x1b\\")
+        );
+
+        // 2. Linear Issue -> app=task; Markdown -> app=bat.
+        let lin = Target::parse("DEV-99", "acme");
+        let (lin_app, _) = AppState::new(
+            lin,
+            Config::default(),
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        assert_eq!(
+            lin_app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=working:app=task\x1b\\")
+        );
+        assert!(lin_app.terminal_title_seq().starts_with("\x1b]2;◈ DEV-99"));
+
+        let md = Target::parse("/tmp/README.md", "");
+        let (md_app, _) = AppState::new(
+            md,
+            Config::default(),
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        assert_eq!(
+            md_app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=working:app=bat\x1b\\")
+        );
+
+        // 3. Fixed override and "off" disable modes.
+        let mut fixed_cfg = Config::default();
+        fixed_cfg.rex_icons.mode = "aside".into();
+        let (fixed_app, _) = AppState::new(
+            Target::parse("DEV-99", "acme"),
+            fixed_cfg,
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        assert_eq!(
+            fixed_app.rex_status_seq().as_deref(),
+            Some("\x1b]7501;state=working:app=aside\x1b\\")
+        );
+
+        let mut off_cfg = Config::default();
+        off_cfg.rex_icons.mode = "off".into();
+        let (off_app, _) = AppState::new(
+            Target::parse("DEV-99", "acme"),
+            off_cfg,
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        assert_eq!(off_app.rex_status_seq(), None);
     }
 }

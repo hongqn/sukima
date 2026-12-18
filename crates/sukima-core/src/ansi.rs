@@ -114,6 +114,65 @@ pub fn osc52_copy_seq(text: &str) -> String {
     format!("\x1b]52;c;{b64}\x07")
 }
 
+/// Clear all OSC 7501 (Program Status Protocol) records on the current terminal.
+pub const OSC7501_CLEAR_SEQ: &str = "\x1b]7501;state=clear\x1b\\";
+
+/// Returns true iff `app` conforms to the OSC 7501 `app` grammar (`[A-Za-z0-9_.+-]{1,32}`).
+#[must_use]
+pub fn is_valid_osc7501_app(app: &str) -> bool {
+    let bytes = app.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+/// Build an OSC 7501 (Program Status Protocol) report sequence for Rex and compatible terminals.
+///
+/// Invalid `app` values are omitted so untrusted config values can never inject control bytes.
+#[must_use]
+pub fn osc7501_status_seq(state: &str, app: Option<&str>) -> String {
+    let clean_state = match state {
+        "idle" | "working" | "done" | "blocked" | "error" | "clear" => state,
+        _ => "idle",
+    };
+    match app.map(str::trim).filter(|a| is_valid_osc7501_app(a)) {
+        Some(valid_app) => format!("\x1b]7501;state={clean_state}:app={valid_app}\x1b\\"),
+        None => format!("\x1b]7501;state={clean_state}\x1b\\"),
+    }
+}
+
+/// Build a sanitized OSC 2 terminal window/tab title sequence.
+///
+/// Strips all C0/C1 control characters and clamps display width so untrusted titles
+/// can never inject escape sequences or overflow narrow tab bars.
+#[must_use]
+pub fn osc2_title_seq(title: &str) -> String {
+    let mut sanitized = String::with_capacity(title.len().min(96));
+    let mut prev_space = true;
+    for ch in title.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                sanitized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            sanitized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = sanitized.trim_end();
+    let bounded = if visible_width(trimmed) > 80 {
+        format!("{}…", slice_plain_cols(trimmed, 0, 79).trim_end())
+    } else {
+        trimmed.to_owned()
+    };
+    format!("\x1b]2;{bounded}\x1b\\")
+}
+
 /// Match a single ANSI CSI, OSC, or Kitty APC escape sequence at the start of `s`.
 /// Returns its byte length if present.
 #[must_use]
@@ -678,5 +737,50 @@ mod tests {
     fn clean_pty_text_strips_cursor_csi_and_keeps_sgr() {
         let raw = "\x1b[2K\rspinner\r\x1b[32mPASS\x1b[0m\r\n\x1b[1Gok";
         assert_eq!(clean_pty_text(raw), "\x1b[32mPASS\x1b[0m\nok");
+    }
+
+    #[test]
+    fn osc7501_validates_app_and_formats_cleanly() {
+        assert_eq!(
+            osc7501_status_seq("idle", Some("github")),
+            "\x1b]7501;state=idle:app=github\x1b\\"
+        );
+        assert_eq!(
+            osc7501_status_seq("working", Some("claude-code_1.0+a")),
+            "\x1b]7501;state=working:app=claude-code_1.0+a\x1b\\"
+        );
+        // Rejects control bytes, colons, semicolons, spaces, and >32 byte names.
+        assert_eq!(
+            osc7501_status_seq("idle", Some("bad:app;name")),
+            "\x1b]7501;state=idle\x1b\\"
+        );
+        assert_eq!(
+            osc7501_status_seq("idle", Some("bad\x1bapp")),
+            "\x1b]7501;state=idle\x1b\\"
+        );
+        assert_eq!(
+            osc7501_status_seq("idle", Some(&"a".repeat(33))),
+            "\x1b]7501;state=idle\x1b\\"
+        );
+        assert_eq!(
+            osc7501_status_seq("invalid-state", Some("hunk")),
+            "\x1b]7501;state=idle:app=hunk\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc2_title_strips_control_chars_and_bounds_width() {
+        let seq = osc2_title_seq("PR #42\x1b]52;c;evil\x07\n  Fix   bug");
+        assert!(seq.starts_with("\x1b]2;"));
+        assert!(seq.ends_with("\x1b\\"));
+        let inner = &seq[4..seq.len() - 2];
+        assert!(!inner.chars().any(char::is_control));
+        assert!(inner.starts_with("PR #42"));
+        assert!(inner.ends_with("Fix bug"));
+
+        let long = "a".repeat(120);
+        let bounded = osc2_title_seq(&long);
+        let inner_long = &bounded[4..bounded.len() - 2];
+        assert!(styled_width(inner_long) <= 80);
     }
 }

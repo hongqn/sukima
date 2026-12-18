@@ -189,6 +189,15 @@ browser_bundle = "com.google.Chrome"
 markdown_app_bundle = "com.apple.TextEdit"
 terminal_bundles = ["com.superlogical.rex"]
 
+# Dynamic Rex pane icons via OSC 7501 (set mode = "off" to disable, or e.g. "aside" for a fixed icon)
+[rex_icons]
+mode = "auto"      # auto | off | <app-id>
+github = "github"
+diff = "hunk"
+linear = "task"
+markdown = "bat"
+fallback = "browser"
+
 # Collapse noisy bot comments by default (press `t` to expand)
 [[collapse_rules]]
 author = "vercel"

@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sukima_core::ansi::osc52_copy_seq;
+use sukima_core::ansi::{OSC7501_CLEAR_SEQ, osc52_copy_seq};
 use sukima_core::app::{AppEvent, AppState, Effect, PersistedHistoryEntry};
 use sukima_core::config::Config;
 use sukima_core::diff::{DiffSide, PendingCommentTarget, ReviewVerdict};
@@ -123,7 +123,17 @@ fn run_interactive(
     app.set_cwd_github_repo(cwd_github_repo);
 
     crossterm::terminal::enable_raw_mode().map_err(|e| format!("raw mode failed: {e}"))?;
-    let _guard = TerminalGuard;
+    let _guard = TerminalGuard {
+        clear_osc7501: !matches!(
+            app.config
+                .rex_icons
+                .mode
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "off" | "none"
+        ),
+    };
 
     let mut stdout = std::io::stdout();
     let mouse_init = if app.mouse_enabled {
@@ -167,6 +177,7 @@ fn run_interactive(
 
     let mut parser = InputParser::new();
     let mut gpu_cache = ImageGpuCache::new();
+    let mut meta = TerminalMeta::default();
     let mut last_size = (cols, rows, cell);
     let mut last_frame = String::new();
     let poll_interval = (app.config.refresh_interval_secs > 0)
@@ -174,9 +185,17 @@ fn run_interactive(
     let mut last_poll = Instant::now();
 
     // Dispatch initial effects (Overview + background PR Diff/Checks prefetch).
-    if dispatch_effects(init_effects, &app, &tx, &mut stdout, &mut last_frame)? {
+    if dispatch_effects(
+        init_effects,
+        &app,
+        &tx,
+        &mut stdout,
+        &mut last_frame,
+        &mut meta,
+    )? {
         return Ok(());
     }
+    meta.sync(&app, &mut stdout)?;
     draw_frame(&mut app, &mut gpu_cache, &mut stdout, &mut last_frame)?;
 
     loop {
@@ -267,16 +286,64 @@ fn run_interactive(
             {
                 last_poll = Instant::now();
             }
-            if dispatch_effects(pending_effects, &app, &tx, &mut stdout, &mut last_frame)? {
+            if dispatch_effects(
+                pending_effects,
+                &app,
+                &tx,
+                &mut stdout,
+                &mut last_frame,
+                &mut meta,
+            )? {
                 break;
             }
         }
         if need_redraw {
+            meta.sync(&app, &mut stdout)?;
             draw_frame(&mut app, &mut gpu_cache, &mut stdout, &mut last_frame)?;
         }
     }
 
     Ok(())
+}
+
+#[derive(Default)]
+struct TerminalMeta {
+    last_status: Option<String>,
+    last_title: Option<String>,
+}
+
+impl TerminalMeta {
+    fn sync(&mut self, app: &AppState, stdout: &mut std::io::Stdout) -> Result<(), String> {
+        let desired_status = app.rex_status_seq();
+        let desired_title = Some(app.terminal_title_seq());
+        let mut buf = String::new();
+        if desired_status != self.last_status {
+            match &desired_status {
+                Some(seq) => buf.push_str(seq),
+                None if self.last_status.is_some() => buf.push_str(OSC7501_CLEAR_SEQ),
+                None => {}
+            }
+            self.last_status = desired_status;
+        }
+        if desired_title != self.last_title {
+            if let Some(seq) = &desired_title {
+                buf.push_str(seq);
+            }
+            self.last_title = desired_title;
+        }
+        if !buf.is_empty() {
+            stdout
+                .write_all(buf.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.last_status = None;
+        self.last_title = None;
+    }
 }
 
 fn draw_frame(
@@ -303,6 +370,7 @@ fn dispatch_effects(
     tx: &mpsc::Sender<RuntimeMsg>,
     stdout: &mut std::io::Stdout,
     last_frame: &mut String,
+    meta: &mut TerminalMeta,
 ) -> Result<bool, String> {
     for eff in effects {
         match eff {
@@ -381,6 +449,7 @@ fn dispatch_effects(
                 let (ok, message) =
                     run_editor_comment(&target, linear_uuid.as_deref(), app.mouse_enabled, stdout);
                 last_frame.clear();
+                meta.reset();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::CommentPosted { ok, message }));
             }
             Effect::LaunchReviewCommentEditor {
@@ -399,6 +468,7 @@ fn dispatch_effects(
                     stdout,
                 );
                 last_frame.clear();
+                meta.reset();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::ReviewCommentDrafted {
                     draft_id,
                     comment_target,
@@ -422,6 +492,7 @@ fn dispatch_effects(
                     stdout,
                 );
                 last_frame.clear();
+                meta.reset();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::ReviewSummaryEdited {
                     summary,
                     cancelled,
@@ -445,6 +516,7 @@ fn dispatch_effects(
             Effect::EditFile(path) => {
                 let (ok, message) = run_editor_file(&path, app.mouse_enabled, stdout);
                 last_frame.clear();
+                meta.reset();
                 let _ = tx.send(RuntimeMsg::App(AppEvent::FileEdited { ok, message }));
             }
         }
@@ -472,7 +544,7 @@ fn run_editor_file(
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = write!(
         stdout,
-        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}\x1b[?25h\x1b[?1049l"
+        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}{OSC7501_CLEAR_SEQ}\x1b[?25h\x1b[?1049l"
     )
     .and_then(|()| stdout.flush());
 
@@ -523,7 +595,7 @@ fn run_editor_comment(
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = write!(
         stdout,
-        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}\x1b[?25h\x1b[?1049l"
+        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}{OSC7501_CLEAR_SEQ}\x1b[?25h\x1b[?1049l"
     )
     .and_then(|()| stdout.flush());
 
@@ -598,7 +670,7 @@ fn run_editor_template(
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = write!(
         stdout,
-        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}\x1b[?25h\x1b[?1049l"
+        "\x1b[?1000l\x1b[?1006l{CLEAR_PLACEMENTS_SEQ}{OSC7501_CLEAR_SEQ}\x1b[?25h\x1b[?1049l"
     )
     .and_then(|()| stdout.flush());
 
@@ -698,15 +770,22 @@ fn run_editor_review_summary(
     run_editor_template(initial_summary, &header, mouse_enabled, stdout)
 }
 
-struct TerminalGuard;
+struct TerminalGuard {
+    clear_osc7501: bool,
+}
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
         let mut stdout = std::io::stdout();
+        let clear_status = if self.clear_osc7501 {
+            OSC7501_CLEAR_SEQ
+        } else {
+            ""
+        };
         let _ = write!(
             stdout,
-            "\x1b[?1000l\x1b[?1006l{CLEAR_ALL_IMAGES_SEQ}\x1b[?25h\x1b[?1049l"
+            "\x1b[?1000l\x1b[?1006l{CLEAR_ALL_IMAGES_SEQ}{clear_status}\x1b[?25h\x1b[?1049l"
         );
         let _ = stdout.flush();
     }

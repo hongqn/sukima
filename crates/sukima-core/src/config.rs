@@ -66,6 +66,38 @@ impl CollapseRule {
     }
 }
 
+/// Dynamic Rex pane icon mapping emitted via OSC 7501 (`Program Status Protocol`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RexIconsConfig {
+    /// Icon selection mode: `"auto"` (dynamic by target/tab), `"off"` (disable OSC 7501),
+    /// or any fixed valid OSC 7501 `app` ID (e.g. `"aside"`, `"inspector"`, `"github"`).
+    pub mode: String,
+    /// `app` ID for GitHub PR Overview/Checks and GitHub Issues.
+    pub github: String,
+    /// `app` ID for GitHub PR Diff tab.
+    pub diff: String,
+    /// `app` ID for Linear Issues.
+    pub linear: String,
+    /// `app` ID for local and GitHub Markdown documents.
+    pub markdown: String,
+    /// `app` ID for unknown/fallback targets.
+    pub fallback: String,
+}
+
+impl Default for RexIconsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "auto".to_owned(),
+            github: "github".to_owned(),
+            diff: "hunk".to_owned(),
+            linear: "task".to_owned(),
+            markdown: "bat".to_owned(),
+            fallback: "browser".to_owned(),
+        }
+    }
+}
+
 /// Top-level user configuration loaded from `~/.config/sukima/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,6 +131,8 @@ pub struct Config {
     pub markdown_app_bundle: String,
     /// macOS terminal bundle IDs from which `SukimaOpener.app` routes clicks into `sukima open`.
     pub terminal_bundles: Vec<String>,
+    /// Dynamic Rex pane icon mapping emitted via OSC 7501 (`Program Status Protocol`).
+    pub rex_icons: RexIconsConfig,
 }
 
 impl Default for Config {
@@ -123,6 +157,7 @@ impl Default for Config {
             browser_bundle: "com.google.Chrome".to_owned(),
             markdown_app_bundle: String::new(),
             terminal_bundles: vec!["com.superlogical.rex".to_owned()],
+            rex_icons: RexIconsConfig::default(),
         }
     }
 }
@@ -262,5 +297,29 @@ mod tests {
     #[test]
     fn invalid_toml_returns_err() {
         assert!(Config::from_toml("split_ratio = [unclosed").is_err());
+    }
+
+    #[test]
+    fn rex_icons_config_defaults_and_overrides() {
+        let def = Config::default();
+        assert_eq!(def.rex_icons.mode, "auto");
+        assert_eq!(def.rex_icons.github, "github");
+        assert_eq!(def.rex_icons.diff, "hunk");
+        assert_eq!(def.rex_icons.linear, "task");
+        assert_eq!(def.rex_icons.markdown, "bat");
+        assert_eq!(def.rex_icons.fallback, "browser");
+
+        let custom = Config::from_toml(
+            r#"
+            [rex_icons]
+            linear = "aside"
+            diff = "gitchanges"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom.rex_icons.mode, "auto");
+        assert_eq!(custom.rex_icons.linear, "aside");
+        assert_eq!(custom.rex_icons.diff, "gitchanges");
+        assert_eq!(custom.rex_icons.github, "github");
     }
 }
