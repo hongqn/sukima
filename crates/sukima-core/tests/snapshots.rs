@@ -39,6 +39,7 @@ fn snapshot_linear_issue_card_with_collapsed_and_threaded_comments() {
         cycle: "Cycle 12".into(),
         branch_name: "feat/dev-42-epoch-guard".into(),
         description: "## Summary\n\nFixes DEV-41.\n\n| Check | Status |\n| --- | --- |\n| TLC | Pass |\n| Kani | Pass |\n".into(),
+        labels: Vec::new(),
         parent: Some(LinearRef {
             identifier: "DEV-1".into(),
             title: "Rust rewrite".into(),

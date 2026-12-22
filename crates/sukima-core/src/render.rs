@@ -347,6 +347,16 @@ where
         push_card_lines(&mut doc.lines, &bline, inner_w);
     }
 
+    if !issue.labels.is_empty() {
+        let pills = issue
+            .labels
+            .iter()
+            .map(|lb| pill(&lb.name, Some(&lb.color), (94, 129, 172)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        push_card_lines(&mut doc.lines, &pills, inner_w);
+    }
+
     doc.lines
         .push(format!("{C_BORDER}╰{}╯{RST}", "─".repeat(width - 2)));
     doc.lines.push(String::new());
@@ -909,5 +919,60 @@ mod tests {
         assert_eq!(ordered.len(), 4);
         assert_eq!(ordered[0], (2, 0));
         assert_eq!(ordered[1], (3, 1));
+    }
+
+    #[test]
+    fn render_linear_issue_displays_label_pills() {
+        let cfg = Config::default();
+        let ignored = cfg.ignored_prefixes();
+        let issue = LinearIssue {
+            id: "uuid-1".into(),
+            identifier: "DEV-99".into(),
+            title: "Show Linear labels".into(),
+            url: "https://linear.app/acme/issue/DEV-99".into(),
+            state_name: "In Progress".into(),
+            state_color: "#f2c94c".into(),
+            project: String::new(),
+            cycle: String::new(),
+            branch_name: String::new(),
+            description: String::new(),
+            labels: vec![
+                crate::model::LinearLabel {
+                    name: "Bug".into(),
+                    color: "#eb5757".into(),
+                },
+                crate::model::LinearLabel {
+                    name: "High Priority".into(),
+                    color: "#f2994a".into(),
+                },
+            ],
+            parent: None,
+            blocked_by: Vec::new(),
+            blocking: Vec::new(),
+            children: Vec::new(),
+            attachments: Vec::new(),
+            comments: Vec::new(),
+        };
+        let ctx = RenderContext {
+            width: 80,
+            workspace: "acme",
+            config: &cfg,
+            ignored_prefixes: &ignored,
+            hide_collapsed: true,
+            show_images: false,
+            cell: CellMetrics::default(),
+            now_unix: 0,
+            max_diagram_rows: 36,
+            mermaid_cache_dir: None,
+        };
+        let doc = render_linear_issue(&issue, ctx, |_| ImageSlot::Failed);
+        let plain: String = doc
+            .lines
+            .iter()
+            .map(|l| crate::ansi::strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plain.contains("Bug"));
+        assert!(plain.contains("High Priority"));
     }
 }

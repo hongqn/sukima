@@ -52,6 +52,8 @@ pub struct LinearIssue {
     pub cycle: String,
     pub branch_name: String,
     pub description: String,
+    #[serde(default)]
+    pub labels: Vec<LinearLabel>,
     pub parent: Option<LinearRef>,
     #[serde(default)]
     pub blocked_by: Vec<LinearRelation>,
@@ -60,6 +62,12 @@ pub struct LinearIssue {
     pub children: Vec<LinearSubIssue>,
     pub attachments: Vec<LinearAttachment>,
     pub comments: Vec<LinearComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearLabel {
+    pub name: String,
+    pub color: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +208,9 @@ query SukimaIssue($id: String!) {
     state { name color }
     project { name }
     cycle { name }
+    labels(first: 50) {
+      nodes { name color }
+    }
     parent { identifier title }
     relations(first: 50) {
       nodes {
@@ -356,6 +367,21 @@ fn parse_linear_object(v: &Value) -> Result<LinearIssue, String> {
         }
     }
 
+    let labels = extract_nodes(v.get("labels"))
+        .into_iter()
+        .filter_map(|lb| {
+            let name = str_field(lb, "name");
+            if name.is_empty() {
+                None
+            } else {
+                Some(LinearLabel {
+                    name,
+                    color: str_field(lb, "color"),
+                })
+            }
+        })
+        .collect();
+
     let children = extract_nodes(v.get("children"))
         .into_iter()
         .map(|ch| LinearSubIssue {
@@ -423,6 +449,7 @@ fn parse_linear_object(v: &Value) -> Result<LinearIssue, String> {
         cycle: nested_str(v, "cycle", "name"),
         branch_name: str_field(v, "branchName"),
         description: str_field(v, "description"),
+        labels,
         parent,
         blocked_by,
         blocking,
@@ -879,6 +906,7 @@ mod tests {
               "state": { "name": "In Progress", "color": "#f2c94c" },
               "project": { "name": "Core" },
               "cycle": { "name": "Sprint 5" },
+              "labels": { "nodes": [{ "name": "Bug", "color": "#eb5757" }, { "name": "TUI", "color": "#5e81ac" }] },
               "parent": { "identifier": "DEV-1", "title": "Epic" },
               "children": { "nodes": [{ "identifier": "DEV-43", "title": "Sub", "state": { "name": "Todo", "color": "#ccc" } }] },
               "attachments": { "nodes": [{ "title": "PR #9", "url": "https://github.com/acme/app/pull/9" }] },
@@ -888,6 +916,10 @@ mod tests {
         }"##;
         let issue = parse_linear_graphql_json(gql).unwrap();
         assert_eq!(issue.identifier, "DEV-42");
+        assert_eq!(issue.labels.len(), 2);
+        assert_eq!(issue.labels[0].name, "Bug");
+        assert_eq!(issue.labels[0].color, "#eb5757");
+        assert_eq!(issue.labels[1].name, "TUI");
         assert_eq!(issue.children.len(), 1);
         assert_eq!(issue.comments.len(), 1);
         assert_eq!(issue.comments[0].author, "Alice");
