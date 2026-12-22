@@ -284,9 +284,137 @@ esac
     );
     let log2 = fs::read_to_string(&log_file).unwrap();
     assert!(
-        log2.contains("-S devbox --timeout 8s split -s s1") && log2.contains("exec sukima \"$1\""),
+        log2.contains("-S devbox --timeout 8s split -s s1")
+            && log2.contains("$HOME/.cargo/bin")
+            && log2.contains("exec sukima \"$1\""),
         "log2:\n{log2}"
     );
+}
+
+#[test]
+fn doctor_and_open_discover_cargo_bin_and_rex_app_under_launchd_path() {
+    let tmp = TempDir::new("launchd-path");
+    let cargo_bin = tmp.path().join(".cargo/bin");
+    fs::create_dir_all(&cargo_bin).unwrap();
+    write_exec(
+        &cargo_bin,
+        "gh",
+        r#"#!/bin/sh
+exit 0
+"#,
+    );
+
+    #[cfg(target_os = "macos")]
+    let rex_log = tmp.path().join("bundled-rex.log");
+    #[cfg(target_os = "macos")]
+    {
+        let rex_dir = tmp.path().join(
+            "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS",
+        );
+        fs::create_dir_all(&rex_dir).unwrap();
+        write_exec(
+            &rex_dir,
+            "rex",
+            &format!(
+                r#"#!/bin/sh
+echo "$@" >> "{}"
+case "$*" in
+  *"session inspect"*)
+    cat <<'EOF'
+{{
+  "active_window_id": "w1",
+  "windows": [{{
+    "window_id": "w1",
+    "focused_block_id": "b1",
+    "layers": [{{
+      "kind": "tiled",
+      "blocks": [
+        {{"block_id": "b1", "label": "shell"}}
+      ]
+    }}]
+  }}]
+}}
+EOF
+    ;;
+esac
+"#,
+                rex_log.display()
+            ),
+        );
+    }
+
+    let launchd_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    let doc = Command::new(sukima_bin())
+        .arg("doctor")
+        .env("HOME", tmp.path())
+        .env("PATH", launchd_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        doc.status.success(),
+        "doctor stderr:\n{}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains(&format!("{}/gh", cargo_bin.display())),
+        "expected doctor to find gh in ~/.cargo/bin, got:\n{doc_out}"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            doc_out.contains("Rex Server.app/Contents/MacOS/rex"),
+            "expected doctor to find bundled Rex.app CLI, got:\n{doc_out}"
+        );
+
+        let open = Command::new(sukima_bin())
+            .args([
+                "open",
+                "https://github.com/acme/sukima/pull/7",
+                "--mux",
+                "rex",
+                "--server",
+                "local",
+                "--session",
+                "s1",
+                "--block",
+                "b1",
+            ])
+            .env("HOME", tmp.path())
+            .env("PATH", launchd_path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            open.status.success(),
+            "open stderr:\n{}",
+            String::from_utf8_lossy(&open.stderr)
+        );
+        let log = fs::read_to_string(&rex_log).unwrap();
+        assert!(
+            log.contains("split -s s1 --split=right"),
+            "expected bundled rex CLI to be invoked, log:\n{log}"
+        );
+    }
+}
+
+#[test]
+fn setup_integrations_include_cargo_bin_candidate() {
+    for kind in ["rex", "macos-opener", "hammerspoon"] {
+        let out = Command::new(sukima_bin())
+            .args(["setup", kind])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "setup {kind} failed");
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            body.contains(".cargo/bin/sukima"),
+            "expected setup {kind} to include ~/.cargo/bin/sukima candidate"
+        );
+    }
 }
 
 #[test]
@@ -339,17 +467,25 @@ fn cli_resolves_pr_shorthand_from_cwd_git_remote() {
     fs::create_dir_all(&non_repo_dir).unwrap();
 
     // Initialize a real local git repo with a GitHub SSH origin remote.
-    let init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_dir)
-        .status()
-        .unwrap();
+    // Clear inherited GIT_* env vars (e.g. set during git worktree pre-commit hooks).
+    let clear_git_env = |cmd: &mut Command| {
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR");
+    };
+    let mut init_cmd = Command::new("git");
+    init_cmd.args(["init", "-q"]).current_dir(&repo_dir);
+    clear_git_env(&mut init_cmd);
+    let init = init_cmd.status().unwrap();
     assert!(init.success());
-    let remote = Command::new("git")
+
+    let mut remote_cmd = Command::new("git");
+    remote_cmd
         .args(["remote", "add", "origin", "git@github.com:acme/api.git"])
-        .current_dir(&repo_dir)
-        .status()
-        .unwrap();
+        .current_dir(&repo_dir);
+    clear_git_env(&mut remote_cmd);
+    let remote = remote_cmd.status().unwrap();
     assert!(remote.success());
 
     // Fake `gh` CLI that verifies sukima passed the inferred full GitHub PR URL.
@@ -386,16 +522,17 @@ EOF
         ),
     );
 
-    let out = Command::new(sukima_bin())
+    let mut out_cmd = Command::new(sukima_bin());
+    out_cmd
         .arg("PR#123")
         .current_dir(&repo_dir)
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin:/opt/homebrew/bin", bin_dir.display()),
         )
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .stdin(Stdio::null());
+    clear_git_env(&mut out_cmd);
+    let out = out_cmd.output().unwrap();
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -410,16 +547,17 @@ EOF
     );
 
     // Outside any git repo, `sukima PR#123` fails cleanly with a helpful message.
-    let fail = Command::new(sukima_bin())
+    let mut fail_cmd = Command::new(sukima_bin());
+    fail_cmd
         .arg("PR#123")
         .current_dir(&non_repo_dir)
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin:/opt/homebrew/bin", bin_dir.display()),
         )
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .stdin(Stdio::null());
+    clear_git_env(&mut fail_cmd);
+    let fail = fail_cmd.output().unwrap();
     assert!(!fail.status.success());
     let stderr = String::from_utf8_lossy(&fail.stderr);
     assert!(

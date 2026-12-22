@@ -19,6 +19,7 @@ local function resolve_bin(explicit)
   local home = os.getenv("HOME") or ""
   local candidates = {
     home .. "/.local/bin/sukima",
+    home .. "/.cargo/bin/sukima",
     "/opt/homebrew/bin/sukima",
     "/usr/local/bin/sukima",
     "sukima",
@@ -67,11 +68,23 @@ local function pick_screen_link(ctx, bin)
     table.insert(extract_cmd, "--cwd")
     table.insert(extract_cmd, cwd)
   end
-  local res = rex.exec(extract_cmd, { timeout = 5 })
+  local res, exec_err = rex.exec(extract_cmd, { timeout = 5 })
   os.remove(tmp)
 
   if not res or not res.ok or not res.stdout then
-    return nil, "sukima extract failed"
+    local detail = exec_err
+    if (not detail or detail == "") and res and type(res.stderr) == "string" and res.stderr ~= "" then
+      detail = res.stderr
+    end
+    local msg = detail and detail ~= ""
+      and ("sukima extract failed: " .. tostring(detail))
+      or "sukima extract failed"
+    if type(rex.log) == "table" and type(rex.log.warn) == "function" then
+      pcall(rex.log.warn, msg)
+    elseif type(rex.log) == "function" then
+      pcall(rex.log, "warn", msg)
+    end
+    return nil, msg
   end
 
   local items = rex.json.decode(res.stdout)

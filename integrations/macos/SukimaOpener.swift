@@ -176,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let home = NSHomeDirectory()
         let candidates = [
             "\(home)/.local/bin/sukima",
+            "\(home)/.cargo/bin/sukima",
             "/opt/homebrew/bin/sukima",
             "/usr/local/bin/sukima",
         ]

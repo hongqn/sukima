@@ -163,13 +163,13 @@ fn open_in_rex(
                 effective_target = remote_tmp;
             }
         }
-        // Remote launchd/systemd Rex daemons often omit ~/.local/bin from PATH.
+        // Remote launchd/systemd Rex daemons often omit ~/.local/bin and ~/.cargo/bin from PATH.
         // Pass target as positional "$1" to avoid any shell interpolation.
         split.args([
             "--",
             "/bin/sh",
             "-c",
-            r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec sukima "$1""#,
+            r#"PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec sukima "$1""#,
             "sukima",
             &effective_target,
         ]);

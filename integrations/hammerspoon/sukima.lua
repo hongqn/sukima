@@ -15,6 +15,7 @@ local function resolve_bin(explicit)
   local home = os.getenv("HOME") or ""
   for _, path in ipairs({
     home .. "/.local/bin/sukima",
+    home .. "/.cargo/bin/sukima",
     "/opt/homebrew/bin/sukima",
     "/usr/local/bin/sukima",
   }) do

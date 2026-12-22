@@ -174,8 +174,42 @@ fn focus_chrome_tab(w_idx: u32, t_idx: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+const REX_APP_MACOS_BIN_REL: &str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS";
+
 pub fn find_bin(name: &str) -> Option<String> {
-    if let Ok(path) = std::env::var("PATH") {
+    let path = std::env::var("PATH").ok();
+    let home = std::env::var("HOME").ok();
+    find_bin_in(
+        name,
+        path.as_deref(),
+        home.as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn fallback_bin_dirs(home: Option<&str>, is_macos: bool) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        dirs.push(format!("{home}/.local/bin"));
+        dirs.push(format!("{home}/.cargo/bin"));
+        if is_macos {
+            dirs.push(format!("{home}/{REX_APP_MACOS_BIN_REL}"));
+        }
+    }
+    dirs.push("/opt/homebrew/bin".to_owned());
+    dirs.push("/usr/local/bin".to_owned());
+    dirs.push("/usr/bin".to_owned());
+    dirs.push("/bin".to_owned());
+    dirs
+}
+
+fn find_bin_in(
+    name: &str,
+    path_var: Option<&str>,
+    home: Option<&str>,
+    is_macos: bool,
+) -> Option<String> {
+    if let Some(path) = path_var {
         for dir in path.split(':') {
             if dir.is_empty() {
                 continue;
@@ -186,19 +220,138 @@ pub fn find_bin(name: &str) -> Option<String> {
             }
         }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let extras = [
-        format!("{home}/.local/bin"),
-        "/opt/homebrew/bin".to_owned(),
-        "/usr/local/bin".to_owned(),
-        "/usr/bin".to_owned(),
-        "/bin".to_owned(),
-    ];
-    for dir in extras {
+    for dir in fallback_bin_dirs(home, is_macos) {
         let cand = Path::new(&dir).join(name);
         if cand.is_file() {
             return Some(cand.to_string_lossy().into_owned());
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const LAUNCHD_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "sukima-browser-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn find_bin_discovers_cargo_bin_under_launchd_path() {
+        let tmp = TestDir::new("cargo-bin");
+        let cargo_bin = tmp.path().join(".cargo/bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+        let tool = cargo_bin.join("sukima-test-tool");
+        fs::write(&tool, "#!/bin/sh\n").unwrap();
+
+        let found = find_bin_in(
+            "sukima-test-tool",
+            Some(LAUNCHD_PATH),
+            tmp.path().to_str(),
+            true,
+        );
+        assert_eq!(found.as_deref(), tool.to_str());
+    }
+
+    #[test]
+    fn find_bin_prefers_path_then_local_bin_then_cargo_bin() {
+        let tmp = TestDir::new("precedence");
+        let path_dir = tmp.path().join("custom-path");
+        let local_bin = tmp.path().join(".local/bin");
+        let cargo_bin = tmp.path().join(".cargo/bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&cargo_bin).unwrap();
+
+        let cargo_tool = cargo_bin.join("sukima-order-tool");
+        let local_tool = local_bin.join("sukima-order-tool");
+        let path_tool = path_dir.join("sukima-order-tool");
+        fs::write(&cargo_tool, "").unwrap();
+        fs::write(&local_tool, "").unwrap();
+
+        // Without PATH hit, ~/.local/bin wins over ~/.cargo/bin.
+        let found = find_bin_in(
+            "sukima-order-tool",
+            Some(LAUNCHD_PATH),
+            tmp.path().to_str(),
+            true,
+        );
+        assert_eq!(found.as_deref(), local_tool.to_str());
+
+        // With PATH hit, PATH wins over fallback dirs.
+        fs::write(&path_tool, "").unwrap();
+        let custom_path = format!("{}:{LAUNCHD_PATH}", path_dir.display());
+        let found = find_bin_in(
+            "sukima-order-tool",
+            Some(&custom_path),
+            tmp.path().to_str(),
+            true,
+        );
+        assert_eq!(found.as_deref(), path_tool.to_str());
+    }
+
+    #[test]
+    fn find_bin_discovers_macos_rex_app_bundle_only_on_macos() {
+        let tmp = TestDir::new("rex-app");
+        let rex_dir = tmp.path().join(REX_APP_MACOS_BIN_REL);
+        fs::create_dir_all(&rex_dir).unwrap();
+        let bundled = rex_dir.join("sukima-rex-test");
+        fs::write(&bundled, "#!/bin/sh\n").unwrap();
+
+        let on_macos = find_bin_in(
+            "sukima-rex-test",
+            Some(LAUNCHD_PATH),
+            tmp.path().to_str(),
+            true,
+        );
+        assert_eq!(on_macos.as_deref(), bundled.to_str());
+
+        let on_linux = find_bin_in(
+            "sukima-rex-test",
+            Some(LAUNCHD_PATH),
+            tmp.path().to_str(),
+            false,
+        );
+        assert_eq!(on_linux, None);
+    }
+
+    #[test]
+    fn fallback_bin_dirs_omits_home_paths_when_home_missing_or_empty() {
+        let expected = vec![
+            "/opt/homebrew/bin".to_owned(),
+            "/usr/local/bin".to_owned(),
+            "/usr/bin".to_owned(),
+            "/bin".to_owned(),
+        ];
+        assert_eq!(fallback_bin_dirs(None, true), expected);
+        assert_eq!(fallback_bin_dirs(Some(""), true), expected);
+    }
 }
