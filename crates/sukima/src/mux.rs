@@ -25,6 +25,7 @@ pub fn open_in_pane(
         MuxMode::Auto => {
             if session.is_some_and(|s| !s.is_empty())
                 || std::env::var_os("REX_SESSION").is_some()
+                || std::env::var_os("REX_BLOCK").is_some()
                 || (cfg!(target_os = "macos")
                     && find_bin("rex").is_some()
                     && std::env::var_os("TMUX").is_none())
@@ -72,7 +73,16 @@ fn open_in_rex(
         }
     };
 
-    // Inspect active window blocks via `rex session inspect <sid> --json`.
+    let env_rex_block = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
+    let effective_anchor = anchor_block.filter(|s| !s.is_empty()).or_else(|| {
+        if session.is_none_or(str::is_empty) {
+            env_rex_block.as_deref()
+        } else {
+            None
+        }
+    });
+
+    // Inspect session windows via `rex session inspect <sid> --json`.
     let insp = rex_cmd(&rex, &server_label)
         .args([
             "--timeout",
@@ -94,8 +104,8 @@ fn open_in_rex(
 
     let view_json: Value = serde_json::from_slice(&insp.stdout)
         .map_err(|e| format!("invalid rex inspect JSON: {e}"))?;
-    let win_view = parse_rex_active_window(&view_json)?;
-    let plan = plan_open(&win_view, &config.viewer_label, anchor_block);
+    let win_view = parse_rex_target_window(&view_json, effective_anchor)?;
+    let plan = plan_open(&win_view, &config.viewer_label, effective_anchor);
 
     // Close previous viewer block(s) according to the Kani-verified plan.
     if !plan.close_blocks.is_empty() {
@@ -207,6 +217,25 @@ fn resolve_current_rex_session(rex_bin: &str) -> Result<(String, String), String
         return Ok((srv, sid));
     }
 
+    // When running inside a Rex terminal pane, Rex sets `REX_BLOCK` (not `REX_SESSION`).
+    // Query `rex whoami --json` so we target the caller's own session instead of
+    // hijacking whichever Rex window happens to have GUI focus.
+    if std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
+        && let Ok(out) = Command::new(rex_bin)
+            .args(["--timeout", "4s", "whoami", "--json"])
+            .stdin(Stdio::null())
+            .output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+        && let Some(sid) = val
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        let srv = std::env::var("REX_SERVER").unwrap_or_else(|_| "local".to_owned());
+        return Ok((srv, sid.to_owned()));
+    }
+
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/usr/bin/osascript")
@@ -262,26 +291,46 @@ fn resolve_current_rex_session(rex_bin: &str) -> Result<(String, String), String
     }
 }
 
-fn parse_rex_active_window(view: &Value) -> Result<WindowView, String> {
+fn parse_rex_target_window(view: &Value, anchor_block: Option<&str>) -> Result<WindowView, String> {
     let active_wid = view.get("active_window_id").and_then(Value::as_str);
     let windows = view
         .get("windows")
         .and_then(Value::as_array)
         .ok_or_else(|| "No windows in Rex session".to_owned())?;
-    let active_win = windows
-        .iter()
-        .find(|w| w.get("window_id").and_then(Value::as_str) == active_wid)
+
+    let window_has_block = |w: &Value, target_id: &str| -> bool {
+        w.get("layers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|l| l.get("kind").and_then(Value::as_str) == Some("tiled"))
+            .flat_map(|l| {
+                l.get("blocks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .any(|b| b.get("block_id").and_then(Value::as_str) == Some(target_id))
+    };
+
+    let target_win = anchor_block
+        .and_then(|bid| windows.iter().find(|w| window_has_block(w, bid)))
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| w.get("window_id").and_then(Value::as_str) == active_wid)
+        })
         .or_else(|| windows.first())
         .ok_or_else(|| "No active window in Rex session".to_owned())?;
 
-    let focused_block_id = active_win
+    let focused_block_id = target_win
         .get("focused_block_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     let mut blocks = Vec::new();
-    for layer in active_win
+    for layer in target_win
         .get("layers")
         .and_then(Value::as_array)
         .into_iter()
