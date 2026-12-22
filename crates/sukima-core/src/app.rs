@@ -113,6 +113,10 @@ pub enum Effect {
         url: String,
         linear_workspace: String,
     },
+    RenderMermaid {
+        key: String,
+        source: String,
+    },
     CopyClipboard(String),
     OpenBrowser(String),
     LaunchEditor(Target),
@@ -192,6 +196,7 @@ pub struct AppState {
     history: Vec<HistoryFrame>,
     persisted_history: Vec<PersistedHistoryEntry>,
     images: BTreeMap<String, ImageSlot>,
+    mermaid_cache_dir: Option<String>,
     rendered_cache: [Option<RenderedDoc>; 3],
     rendered_diff: Option<RenderedDiff>,
     had_placed_images: bool,
@@ -267,6 +272,7 @@ impl AppState {
             history,
             persisted_history: persisted,
             images: BTreeMap::new(),
+            mermaid_cache_dir: None,
             rendered_cache: [None, None, None],
             rendered_diff: None,
             had_placed_images: false,
@@ -293,6 +299,10 @@ impl AppState {
     /// `PR#123` / `issue#123` jumps work even while viewing a Linear issue.
     pub fn set_cwd_github_repo(&mut self, repo: Option<(String, String)>) {
         self.cwd_github_repo = repo;
+    }
+
+    pub fn set_mermaid_cache_dir(&mut self, dir: Option<String>) {
+        self.mermaid_cache_dir = dir;
     }
 
     /// Build the dynamic OSC 7501 (Rex Program Status Protocol) sequence for the current
@@ -625,20 +635,9 @@ impl AppState {
             self.scroll_pos[idx] = ln.saturating_sub(1);
         }
 
-        // Discover inline image URLs to download asynchronously.
+        // Discover inline image URLs and Mermaid diagrams to fetch/render asynchronously.
         if self.show_images {
-            let doc = self.ensure_rendered(tab);
-            let refs = doc.referenced_images.clone();
-            let ws = self.target.linear_workspace.clone();
-            for url in refs {
-                if !self.images.contains_key(&url) {
-                    self.images.insert(url.clone(), ImageSlot::Loading);
-                    effects.push(Effect::FetchImage {
-                        url,
-                        linear_workspace: ws.clone(),
-                    });
-                }
-            }
+            self.enqueue_media_effects(tab, &mut effects);
         }
         if tab == self.active_tab && !self.search_query.is_empty() {
             self.recompute_search();
@@ -860,19 +859,8 @@ impl AppState {
                     };
                     if self.show_images {
                         let tab = self.active_tab;
-                        let doc = self.ensure_rendered(tab);
-                        let refs = doc.referenced_images.clone();
-                        let ws = self.target.linear_workspace.clone();
                         let mut effects = Vec::new();
-                        for url in refs {
-                            if !self.images.contains_key(&url) {
-                                self.images.insert(url.clone(), ImageSlot::Loading);
-                                effects.push(Effect::FetchImage {
-                                    url,
-                                    linear_workspace: ws.clone(),
-                                });
-                            }
-                        }
+                        self.enqueue_media_effects(tab, &mut effects);
                         effects
                     } else {
                         Vec::new()
@@ -1907,6 +1895,8 @@ impl AppState {
         let idx = tab.index();
         if self.rendered_cache[idx].is_none() {
             let cols = usize::from(self.cols);
+            let body_rows = self.body_rows();
+            let max_diagram_rows = body_rows.saturating_mul(2).clamp(48, 120) as u16;
             let ctx = RenderContext {
                 width: cols,
                 workspace: &self.target.linear_workspace,
@@ -1916,6 +1906,8 @@ impl AppState {
                 show_images: self.show_images,
                 cell: self.cell,
                 now_unix: self.now_unix,
+                max_diagram_rows,
+                mermaid_cache_dir: self.mermaid_cache_dir.as_deref(),
             };
             let doc = match &self.cache[idx] {
                 Some(TabPayload::Linear(issue)) => render_linear_issue(issue, ctx, |u| {
@@ -1940,6 +1932,7 @@ impl AppState {
                             hidden_count: rd.hidden_resolved,
                             placements: Vec::new(),
                             referenced_images: Vec::new(),
+                            mermaid_blocks: Vec::new(),
                         }
                     } else {
                         wrap_text_doc(rendered, cols)
@@ -1954,6 +1947,28 @@ impl AppState {
         self.rendered_cache[idx]
             .as_ref()
             .unwrap_or_else(|| unreachable!())
+    }
+
+    fn enqueue_media_effects(&mut self, tab: Tab, effects: &mut Vec<Effect>) {
+        let doc = self.ensure_rendered(tab);
+        let refs = doc.referenced_images.clone();
+        let mermaid_blocks = doc.mermaid_blocks.clone();
+        let ws = self.target.linear_workspace.clone();
+        for url in refs {
+            if !self.images.contains_key(&url) {
+                self.images.insert(url.clone(), ImageSlot::Loading);
+                effects.push(Effect::FetchImage {
+                    url,
+                    linear_workspace: ws.clone(),
+                });
+            }
+        }
+        for (key, source) in mermaid_blocks {
+            if !self.images.contains_key(&key) {
+                self.images.insert(key.clone(), ImageSlot::Loading);
+                effects.push(Effect::RenderMermaid { key, source });
+            }
+        }
     }
 
     fn recompute_search(&mut self) {
@@ -4686,5 +4701,58 @@ index 1111111..2222222 100644
             0,
         );
         assert_eq!(off_app.rex_status_seq(), None);
+    }
+
+    #[test]
+    fn mermaid_blocks_trigger_render_effect_and_reuse_kitty_image_pipeline() {
+        let md_target = Target::parse("/tmp/diagram.md", "");
+        let (mut app, _) = AppState::new(
+            md_target,
+            Config::default(),
+            vec![],
+            100,
+            30,
+            CellMetrics::default(),
+            0,
+        );
+        let effects = app.handle(AppEvent::FetchCompleted {
+            epoch: app.epoch,
+            generation: app.tab_gen[Tab::Overview.index()],
+            tab: Tab::Overview,
+            result: Ok(TabPayload::Markdown(Box::new(crate::model::MarkdownDoc {
+                title: "diagram.md".into(),
+                subtitle: "/tmp/diagram.md".into(),
+                url: "file:///tmp/diagram.md".into(),
+                content: "# Architecture\n\n```mermaid\nflowchart LR\n  A --> B\n```\n".into(),
+                base_dir: "/tmp".into(),
+            }))),
+        });
+
+        let mermaid_eff = effects.iter().find_map(|e| match e {
+            Effect::RenderMermaid { key, source } => Some((key.clone(), source.clone())),
+            _ => None,
+        });
+        let (key, source) = mermaid_eff.expect("expected RenderMermaid effect");
+        assert!(key.starts_with("mermaid://"));
+        assert_eq!(source, "flowchart LR\n  A --> B");
+
+        // Completing the render via ImageLoaded places the diagram in the rendered doc.
+        let _ = app.handle(AppEvent::ImageLoaded {
+            url: key.clone(),
+            result: Ok(ImageDims {
+                width: 800,
+                height: 400,
+            }),
+        });
+        let doc = app.ensure_rendered(Tab::Overview);
+        assert_eq!(doc.placements.len(), 1);
+        assert_eq!(doc.placements[0].url, key);
+
+        // Pressing `i` toggles images off and falls back to displaying the raw Mermaid source.
+        let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('i'))));
+        let doc_off = app.ensure_rendered(Tab::Overview);
+        assert!(doc_off.placements.is_empty());
+        let plain_off: String = doc_off.lines.iter().map(|l| strip_ansi(l)).collect();
+        assert!(plain_off.contains("flowchart LR"));
     }
 }

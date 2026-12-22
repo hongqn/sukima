@@ -20,6 +20,7 @@ pub struct RenderedDoc {
     pub hidden_count: usize,
     pub placements: Vec<ImagePlacement>,
     pub referenced_images: Vec<String>,
+    pub mermaid_blocks: Vec<(String, String)>,
 }
 
 /// Format an ISO-8601 UTC timestamp relative to `now_unix` (seconds since epoch).
@@ -211,6 +212,8 @@ pub struct RenderContext<'a> {
     pub show_images: bool,
     pub cell: CellMetrics,
     pub now_unix: i64,
+    pub max_diagram_rows: u16,
+    pub mermaid_cache_dir: Option<&'a str>,
 }
 
 /// Render a local or GitHub Markdown document with a compact header card.
@@ -257,6 +260,8 @@ where
                 show_images: ctx.show_images,
                 cell: ctx.cell,
                 image_base_dir: (!doc_in.base_dir.is_empty()).then_some(doc_in.base_dir.as_str()),
+                max_diagram_rows: ctx.max_diagram_rows,
+                mermaid_cache_dir: ctx.mermaid_cache_dir,
             },
             &image_lookup,
         );
@@ -504,6 +509,8 @@ where
                 show_images,
                 cell,
                 image_base_dir: None,
+                max_diagram_rows: ctx.max_diagram_rows,
+                mermaid_cache_dir: ctx.mermaid_cache_dir,
             },
             &image_lookup,
         );
@@ -565,6 +572,8 @@ where
                     show_images,
                     cell,
                     image_base_dir: None,
+                    max_diagram_rows: ctx.max_diagram_rows,
+                    mermaid_cache_dir: ctx.mermaid_cache_dir,
                 },
                 &image_lookup,
             );
@@ -678,6 +687,8 @@ where
                 show_images,
                 cell,
                 image_base_dir: None,
+                max_diagram_rows: ctx.max_diagram_rows,
+                mermaid_cache_dir: ctx.mermaid_cache_dir,
             },
             &image_lookup,
         );
@@ -743,6 +754,8 @@ where
                         show_images,
                         cell,
                         image_base_dir: None,
+                        max_diagram_rows: ctx.max_diagram_rows,
+                        mermaid_cache_dir: ctx.mermaid_cache_dir,
                     },
                     &image_lookup,
                 );
@@ -797,6 +810,11 @@ fn append_md(doc: &mut RenderedDoc, md: crate::markdown::RenderedMarkdown) {
     for u in md.referenced_images {
         if !doc.referenced_images.contains(&u) {
             doc.referenced_images.push(u);
+        }
+    }
+    for (key, source) in md.mermaid_blocks {
+        if !doc.mermaid_blocks.iter().any(|(k, _)| k == &key) {
+            doc.mermaid_blocks.push((key, source));
         }
     }
     doc.lines.extend(md.lines);

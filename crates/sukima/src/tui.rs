@@ -53,6 +53,8 @@ fn run_static(target: Target, config: Config) -> Result<(), String> {
         show_images: false,
         cell: CellMetrics::default(),
         now_unix: now_unix(),
+        max_diagram_rows: 36,
+        mermaid_cache_dir: None,
     };
     match payload {
         TabPayload::Linear(issue) => {
@@ -121,6 +123,11 @@ fn run_interactive(
     let (mut app, init_effects) =
         AppState::new(target, config, prior_history, cols, rows, cell, now_unix());
     app.set_cwd_github_repo(cwd_github_repo);
+    app.set_mermaid_cache_dir(
+        crate::mermaid::mermaid_cache_dir()
+            .to_str()
+            .map(str::to_owned),
+    );
 
     crossterm::terminal::enable_raw_mode().map_err(|e| format!("raw mode failed: {e}"))?;
     let _guard = TerminalGuard {
@@ -418,6 +425,29 @@ fn dispatch_effects(
                         }));
                     }
                 });
+            }
+            Effect::RenderMermaid { key, source } => {
+                let tx_clone = tx.clone();
+                thread::spawn(
+                    move || match crate::mermaid::render_mermaid_png(&key, &source) {
+                        Ok((dims, png)) => {
+                            let _ = tx_clone.send(RuntimeMsg::ImageBytes {
+                                url: key.clone(),
+                                png,
+                            });
+                            let _ = tx_clone.send(RuntimeMsg::App(AppEvent::ImageLoaded {
+                                url: key,
+                                result: Ok(dims),
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = tx_clone.send(RuntimeMsg::App(AppEvent::ImageLoaded {
+                                url: key,
+                                result: Err(e),
+                            }));
+                        }
+                    },
+                );
             }
             Effect::CopyClipboard(text) => {
                 let seq = osc52_copy_seq(&text);

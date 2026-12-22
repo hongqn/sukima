@@ -65,10 +65,16 @@ pub fn run_doctor(config_path: &PathBuf) -> Result<(), String> {
         println!("  · linear: neither LINEAR_API_KEY nor `linear` CLI found (optional)");
     }
 
-    // 4. Optional diff enhancer (`delta`)
+    // 4. Optional diff & diagram enhancers (`delta`, `mmdc`)
     match find_bin("delta") {
         Some(d) => println!("  ✓ delta: {d}"),
         None => println!("  · delta: not found (optional; diffs fall back to plain unified diff)"),
+    }
+    match find_bin("mmdc") {
+        Some(m) => println!("  ✓ mmdc: {m}"),
+        None => println!(
+            "  · mmdc: not found (optional; install `@mermaid-js/mermaid-cli` for Mermaid diagrams)"
+        ),
     }
 
     // 5. Multiplexers (`rex`, `tmux`)

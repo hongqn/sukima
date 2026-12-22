@@ -373,6 +373,8 @@ proptest! {
                 show_images: false,
                 cell: CellMetrics::default(),
                 image_base_dir: None,
+                max_diagram_rows: 36,
+                mermaid_cache_dir: None,
             },
             |_| ImageSlot::Failed,
         );

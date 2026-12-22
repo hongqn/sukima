@@ -2,6 +2,7 @@
 
 mod browser;
 mod doctor;
+mod mermaid;
 mod mux;
 mod provider;
 mod setup;

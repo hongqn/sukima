@@ -17,8 +17,8 @@
         │  - gh / linear CLI    │ <────────────────── │  - input state machine   │
         │  - Linear GraphQL     │       Effects       │  - markdown / ansi / TUI │
         │  - HTTP + image crate │                     │  - kitty / DEC 2026      │
-        └───────────────────────┘                     │  - pane reuse policy     │
-                                                      └──────────────────────────┘
+        │  - mmdc -> PNG cache  │                     │  - pane reuse policy     │
+        └───────────────────────┘                     └──────────────────────────┘
 ```
 
 The workspace is split into a pure functional core (`sukima-core`) and an imperative shell

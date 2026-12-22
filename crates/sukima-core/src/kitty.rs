@@ -29,6 +29,8 @@ pub struct ImagePlacement {
     pub rows: u16,
     /// 1-based terminal column offset.
     pub col_offset: u16,
+    /// Native pixel dimensions of the transmitted image (used for vertical viewport cropping).
+    pub img_dims: ImageDims,
 }
 
 /// Compute terminal `(cols, rows)` box for an inline image.
@@ -43,6 +45,30 @@ pub fn calc_cell_box(
     max_cols: u16,
     max_rows: u16,
 ) -> (u16, u16) {
+    calc_cell_box_inner(dims, cell, max_cols, max_rows, false)
+}
+
+/// Compute terminal `(cols, rows)` box for a dense diagram (e.g. Mermaid).
+///
+/// Uses the full available `max_cols` width (without the 85% thumbnail shrink)
+/// so diagram text stays as large and legible as possible within the pane.
+#[must_use]
+pub fn calc_diagram_cell_box(
+    dims: ImageDims,
+    cell: CellMetrics,
+    max_cols: u16,
+    max_rows: u16,
+) -> (u16, u16) {
+    calc_cell_box_inner(dims, cell, max_cols, max_rows, true)
+}
+
+fn calc_cell_box_inner(
+    dims: ImageDims,
+    cell: CellMetrics,
+    max_cols: u16,
+    max_rows: u16,
+    full_width: bool,
+) -> (u16, u16) {
     let cap_cols = max_cols.max(1);
     let cap_rows = max_rows.max(1);
     if dims.width == 0 || dims.height == 0 {
@@ -56,11 +82,23 @@ pub fn calc_cell_box(
         (2, 1)
     };
 
-    let target_cols = u64::from(cap_cols.saturating_sub(4).max(1)).min(
-        (u64::from(cap_cols) * 85 / 100)
-            .max(20)
-            .min(u64::from(cap_cols)),
-    );
+    let target_cols = if full_width {
+        if dims.height > dims.width {
+            // Portrait diagrams (e.g. tall sequence diagrams): use ~85% width (min 60 cols)
+            // so text matches terminal body readability without becoming overly tall.
+            ((u64::from(cap_cols) * 85) / 100)
+                .max(60)
+                .min(u64::from(cap_cols))
+        } else {
+            u64::from(cap_cols)
+        }
+    } else {
+        u64::from(cap_cols.saturating_sub(4).max(1)).min(
+            (u64::from(cap_cols) * 85 / 100)
+                .max(20)
+                .min(u64::from(cap_cols)),
+        )
+    };
     let pw = u64::from(dims.width);
     let ph = u64::from(dims.height);
 
@@ -167,9 +205,13 @@ pub struct ScreenPlacement<'a> {
     pub screen_col: u16,
     pub cols: u16,
     pub rows: u16,
+    /// Optional Kitty source rectangle `(x, y, w, h)` in pixels when partially scrolled.
+    pub crop: Option<(u32, u32, u32, u32)>,
 }
 
-/// Return only placements that fit completely inside `[top, top + body_rows)`.
+/// Return placements intersecting `[top, top + body_rows)`, cropping vertically via
+/// Kitty source rectangles (`x, y, w, h`) when an image is taller than the viewport
+/// or partially scrolled off the top/bottom edge.
 #[must_use]
 pub fn visible_placements<'a>(
     placements: &'a [ImagePlacement],
@@ -178,6 +220,12 @@ pub fn visible_placements<'a>(
     cols: u16,
 ) -> Vec<ScreenPlacement<'a>> {
     let body = usize::from(body_rows);
+    if body == 0 {
+        return Vec::new();
+    }
+    let Some(view_end) = top.checked_add(body) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for p in placements {
         if p.rows == 0 || p.cols == 0 {
@@ -187,22 +235,50 @@ pub fn visible_placements<'a>(
         let Some(im_end) = im_top.checked_add(usize::from(p.rows)) else {
             continue;
         };
-        let Some(view_end) = top.checked_add(body) else {
+        if im_end <= top || im_top >= view_end {
+            continue;
+        }
+
+        let vis_start = im_top.max(top);
+        let vis_end = im_end.min(view_end);
+        let vis_rows = (vis_end - vis_start) as u16;
+        if vis_rows == 0 {
+            continue;
+        }
+
+        let rel_row = vis_start - top;
+        let screen_row = (rel_row as u16).saturating_add(2);
+        let screen_col = p.col_offset.clamp(1, cols.max(1));
+        let fit_cols = p.cols.min(cols.saturating_sub(screen_col - 1).max(1));
+
+        let crop = if vis_start == im_top && vis_end == im_end {
+            None
+        } else if p.img_dims.width > 0 && p.img_dims.height > 0 {
+            let total_rows = u64::from(p.rows);
+            let img_h = u64::from(p.img_dims.height);
+            let top_skip = (vis_start - im_top) as u64;
+            let bot_end = (vis_end - im_top) as u64;
+            let src_y =
+                ((top_skip.saturating_mul(img_h)) / total_rows).min(img_h.saturating_sub(1)) as u32;
+            let src_end_y = ((bot_end.saturating_mul(img_h)) / total_rows).min(img_h) as u32;
+            let src_h = src_end_y
+                .saturating_sub(src_y)
+                .max(1)
+                .min(p.img_dims.height.saturating_sub(src_y).max(1));
+            Some((0, src_y, p.img_dims.width, src_h))
+        } else {
+            // Cannot crop an image without known pixel dimensions; skip partial view.
             continue;
         };
-        if im_top >= top && im_end <= view_end {
-            let rel_row = im_top - top;
-            let screen_row = (rel_row as u16).saturating_add(2);
-            let screen_col = p.col_offset.clamp(1, cols.max(1));
-            let fit_cols = p.cols.min(cols.saturating_sub(screen_col - 1).max(1));
-            out.push(ScreenPlacement {
-                url: &p.url,
-                screen_row,
-                screen_col,
-                cols: fit_cols,
-                rows: p.rows,
-            });
-        }
+
+        out.push(ScreenPlacement {
+            url: &p.url,
+            screen_row,
+            screen_col,
+            cols: fit_cols,
+            rows: vis_rows,
+            crop,
+        });
     }
     out
 }
@@ -210,10 +286,16 @@ pub fn visible_placements<'a>(
 /// Emit Kitty placement escape sequence (`a=p`) at explicit cursor coordinates.
 #[must_use]
 pub fn placement_seq(img_id: u32, p: &ScreenPlacement<'_>) -> String {
-    format!(
-        "\x1b[{};{}H\x1b_Ga=p,i={img_id},c={},r={},C=1,q=2\x1b\\",
-        p.screen_row, p.screen_col, p.cols, p.rows
-    )
+    match p.crop {
+        Some((x, y, w, h)) => format!(
+            "\x1b[{};{}H\x1b_Ga=p,i={img_id},x={x},y={y},w={w},h={h},c={},r={},C=1,q=2\x1b\\",
+            p.screen_row, p.screen_col, p.cols, p.rows
+        ),
+        None => format!(
+            "\x1b[{};{}H\x1b_Ga=p,i={img_id},c={},r={},C=1,q=2\x1b\\",
+            p.screen_row, p.screen_col, p.cols, p.rows
+        ),
+    }
 }
 
 /// Delete current Kitty placements (`d=a`) while keeping uploaded textures in GPU cache.
@@ -251,6 +333,10 @@ mod kani_proofs {
         let (c, r) = calc_cell_box(dims, cell, max_cols, max_rows);
         assert!(c >= 1 && c <= max_cols.max(1));
         assert!(r >= 1 && r <= max_rows.max(1));
+
+        let (dc, dr) = calc_diagram_cell_box(dims, cell, max_cols, max_rows);
+        assert!(dc >= 1 && dc <= max_cols.max(1));
+        assert!(dr >= 1 && dr <= max_rows.max(1));
     }
 
     #[kani::proof]
@@ -296,6 +382,10 @@ mod kani_proofs {
             cols: p_cols,
             rows: p_rows,
             col_offset,
+            img_dims: ImageDims {
+                width: 800,
+                height: 600,
+            },
         };
         let arr = [p];
         let vis = visible_placements(&arr, usize::from(top), body_rows, cols);
@@ -307,6 +397,11 @@ mod kani_proofs {
                 sp.cols >= 1
                     && u32::from(sp.screen_col) + u32::from(sp.cols) - 1 <= u32::from(cols)
             );
+            if let Some((x, y, w, h)) = sp.crop {
+                assert_eq!(x, 0);
+                assert_eq!(w, 800);
+                assert!(h >= 1 && y + h <= 600);
+            }
         }
     }
 }
@@ -328,6 +423,18 @@ mod tests {
         );
         assert!(c <= 100 && r <= 16);
         assert_eq!(r, 16);
+
+        let (dc, dr) = calc_diagram_cell_box(
+            ImageDims {
+                width: 1200,
+                height: 900,
+            },
+            CellMetrics { px_w: 10, px_h: 20 },
+            100,
+            40,
+        );
+        assert_eq!(dc, 100);
+        assert_eq!(dr, 38);
         assert_eq!(c, 64);
 
         let (c0, r0) = calc_cell_box(
@@ -352,29 +459,39 @@ mod tests {
     }
 
     #[test]
-    fn visible_placements_filters_partially_clipped_images() {
+    fn visible_placements_crops_partially_scrolled_images() {
         let p = ImagePlacement {
             url: "https://example.com/a.png".into(),
             start_line: 5,
             cols: 30,
             rows: 6,
             col_offset: 3,
+            img_dims: ImageDims {
+                width: 600,
+                height: 600,
+            },
         };
-        assert_eq!(
-            visible_placements(std::slice::from_ref(&p), 5, 10, 80).len(),
-            1
-        );
-        assert_eq!(
-            visible_placements(std::slice::from_ref(&p), 6, 10, 80).len(),
-            0
-        );
-        assert_eq!(
-            visible_placements(std::slice::from_ref(&p), 0, 10, 80).len(),
-            0
-        );
-        assert_eq!(
-            visible_placements(std::slice::from_ref(&p), 0, 11, 80).len(),
-            1
-        );
+        // Fully visible: no crop needed.
+        let full = visible_placements(std::slice::from_ref(&p), 5, 10, 80);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].rows, 6);
+        assert_eq!(full[0].crop, None);
+
+        // Top 1 row scrolled off: renders bottom 5 rows with y=100, h=500.
+        let clipped_top = visible_placements(std::slice::from_ref(&p), 6, 10, 80);
+        assert_eq!(clipped_top.len(), 1);
+        assert_eq!(clipped_top[0].screen_row, 2);
+        assert_eq!(clipped_top[0].rows, 5);
+        assert_eq!(clipped_top[0].crop, Some((0, 100, 600, 500)));
+
+        // Bottom 2 rows clipped: renders top 4 rows with y=0, h=400.
+        let clipped_bot = visible_placements(std::slice::from_ref(&p), 0, 9, 80);
+        assert_eq!(clipped_bot.len(), 1);
+        assert_eq!(clipped_bot[0].screen_row, 7);
+        assert_eq!(clipped_bot[0].rows, 4);
+        assert_eq!(clipped_bot[0].crop, Some((0, 0, 600, 400)));
+
+        // Completely off-screen: omitted.
+        assert!(visible_placements(std::slice::from_ref(&p), 11, 10, 80).is_empty());
     }
 }

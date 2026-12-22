@@ -8,7 +8,7 @@ use crate::ansi::{
     C_QUOTE_BAR, DIM, ITALIC, RST, STRIKE, bg_rgb, fg_rgb, fit_ansi, osc8, pad_ansi, strip_ansi,
     styled_width, ul_dotted_rgb, wrap_ansi_line,
 };
-use crate::kitty::{CellMetrics, ImageDims, ImagePlacement, calc_cell_box};
+use crate::kitty::{CellMetrics, ImageDims, ImagePlacement, calc_cell_box, calc_diagram_cell_box};
 use crate::target::{Target, TargetKind, scan_bare_linear_ids, scan_urls};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::BTreeSet;
@@ -27,6 +27,23 @@ pub struct RenderedMarkdown {
     pub lines: Vec<String>,
     pub placements: Vec<ImagePlacement>,
     pub referenced_images: Vec<String>,
+    pub mermaid_blocks: Vec<(String, String)>,
+}
+
+/// Deterministic synthetic cache key for a Mermaid diagram source block.
+///
+/// Uses 128-bit FNV-1a so identical diagrams share a single rendered PNG
+/// without embedding the full diagram source into every `ImagePlacement` key.
+#[must_use]
+pub fn mermaid_cache_key(source: &str) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in source.as_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("mermaid://{hash:032x}")
 }
 
 /// Rendering parameters for `render_markdown`.
@@ -39,6 +56,8 @@ pub struct MarkdownOpts<'a> {
     pub show_images: bool,
     pub cell: CellMetrics,
     pub image_base_dir: Option<&'a str>,
+    pub max_diagram_rows: u16,
+    pub mermaid_cache_dir: Option<&'a str>,
 }
 
 /// Render Markdown into styled terminal lines plus Kitty image placements.
@@ -72,6 +91,13 @@ where
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MermaidRenderOutcome {
+    Placed,
+    Loading,
+    Failed,
+}
+
 struct MdState<'a> {
     eff_w: usize,
     indent: &'a str,
@@ -81,6 +107,8 @@ struct MdState<'a> {
     show_images: bool,
     cell: CellMetrics,
     image_base_dir: Option<&'a str>,
+    max_diagram_rows: u16,
+    mermaid_cache_dir: Option<&'a str>,
 
     inline_buf: String,
     bold: bool,
@@ -117,6 +145,8 @@ impl<'a> MdState<'a> {
             show_images: opts.show_images,
             cell: opts.cell,
             image_base_dir: opts.image_base_dir,
+            max_diagram_rows: opts.max_diagram_rows,
+            mermaid_cache_dir: opts.mermaid_cache_dir,
             inline_buf: String::new(),
             bold: false,
             italic: false,
@@ -325,19 +355,37 @@ impl<'a> MdState<'a> {
             }
             TagEnd::CodeBlock => {
                 self.in_code_block = false;
+                let code_text = core::mem::take(&mut self.code_buf);
+                let is_mermaid = self
+                    .code_lang
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("mermaid"));
+                let trimmed_mermaid = code_text.trim();
+                let mut mermaid_loading = false;
+                if is_mermaid && self.show_images && !trimmed_mermaid.is_empty() {
+                    match self.emit_mermaid(trimmed_mermaid, image_lookup, out) {
+                        MermaidRenderOutcome::Placed => return,
+                        MermaidRenderOutcome::Loading => mermaid_loading = true,
+                        MermaidRenderOutcome::Failed => {}
+                    }
+                }
                 let lang = if self.code_lang.is_empty() {
                     "code"
                 } else {
                     self.code_lang.as_str()
                 };
-                let hdr = format!("{C_CODE_BG}{C_MUTED} ▎ {lang} ");
+                let hdr = if mermaid_loading {
+                    format!("{C_CODE_BG}{C_MUTED} ▎ {lang} (rendering…) ")
+                } else {
+                    format!("{C_CODE_BG}{C_MUTED} ▎ {lang} ")
+                };
                 out.lines.push(format!(
                     "{}{}{RST}",
                     self.indent,
                     pad_ansi(&hdr, self.eff_w, C_CODE_BG)
                 ));
                 let code_w = self.eff_w.saturating_sub(4).max(12);
-                let code_text = core::mem::take(&mut self.code_buf);
                 let code_lines: Vec<&str> = code_text.trim_end_matches('\n').split('\n').collect();
                 for cl in code_lines {
                     for wl in wrap_ansi_line(cl, code_w) {
@@ -497,6 +545,65 @@ impl<'a> MdState<'a> {
         }
     }
 
+    /// Emit an inline Mermaid diagram slot via Kitty Graphics when ready.
+    ///
+    /// While loading (or when rendering failed), returns `Loading` / `Failed` so the
+    /// caller renders the raw fenced `mermaid` code block until the rendered PNG
+    /// replaces it.
+    fn emit_mermaid<F>(
+        &self,
+        source: &str,
+        image_lookup: &F,
+        out: &mut RenderedMarkdown,
+    ) -> MermaidRenderOutcome
+    where
+        F: Fn(&str) -> ImageSlot,
+    {
+        let key = mermaid_cache_key(source);
+        if !out.mermaid_blocks.iter().any(|(k, _)| k == &key) {
+            out.mermaid_blocks.push((key.clone(), source.to_owned()));
+        }
+
+        match image_lookup(&key) {
+            ImageSlot::Ready(dims) => {
+                let caption = if let (Some(dir), Some(hash)) =
+                    (self.mermaid_cache_dir, key.strip_prefix("mermaid://"))
+                {
+                    let file_url = format!("file://{}/{hash}.png", dir.trim_end_matches('/'));
+                    let style = format!("{C_MUTED}{ITALIC}{}", ul_dotted_rgb(136, 146, 166));
+                    osc8(&file_url, "◈ Mermaid diagram", Some(&style))
+                } else {
+                    format!("{C_MUTED}{ITALIC}◈ Mermaid diagram{RST}")
+                };
+                for wl in wrap_ansi_line(&caption, self.eff_w) {
+                    out.lines.push(format!("{}{wl}", self.indent));
+                }
+                let (img_c, img_r) = calc_diagram_cell_box(
+                    dims,
+                    self.cell,
+                    self.eff_w.min(u16::MAX as usize) as u16,
+                    self.max_diagram_rows.max(1),
+                );
+                let start_line = out.lines.len();
+                out.placements.push(ImagePlacement {
+                    url: key,
+                    start_line,
+                    cols: img_c,
+                    rows: img_r,
+                    col_offset: (self.indent_w + 1).min(u16::MAX as usize) as u16,
+                    img_dims: dims,
+                });
+                for _ in 0..img_r {
+                    out.lines.push(self.indent.to_owned());
+                }
+                out.lines.push(self.indent.to_owned());
+                MermaidRenderOutcome::Placed
+            }
+            ImageSlot::Loading => MermaidRenderOutcome::Loading,
+            ImageSlot::Failed => MermaidRenderOutcome::Failed,
+        }
+    }
+
     fn emit_image<F>(&self, url: &str, alt: &str, image_lookup: &F, out: &mut RenderedMarkdown)
     where
         F: Fn(&str) -> ImageSlot,
@@ -557,6 +664,7 @@ impl<'a> MdState<'a> {
                     cols: img_c,
                     rows: img_r,
                     col_offset: (self.indent_w + 1).min(u16::MAX as usize) as u16,
+                    img_dims: dims,
                 });
                 for _ in 0..img_r {
                     out.lines.push(self.indent.to_owned());
@@ -881,6 +989,8 @@ fn main() {}
                 show_images: true,
                 cell: CellMetrics::default(),
                 image_base_dir: None,
+                max_diagram_rows: 36,
+                mermaid_cache_dir: None,
             },
             |_| {
                 ImageSlot::Ready(ImageDims {
@@ -905,5 +1015,66 @@ fn main() {}
             res.referenced_images,
             vec!["https://uploads.linear.app/a.png"]
         );
+    }
+
+    #[test]
+    fn mermaid_block_renders_kitty_slot_and_falls_back_on_failure_or_images_off() {
+        let md = "```mermaid\nflowchart LR\n  A --> B\n```\n";
+        let ignored = Config::default().ignored_prefixes();
+        let base_opts = |show_images| MarkdownOpts {
+            width: 72,
+            linear_workspace: "acme",
+            indent: "",
+            ignored_prefixes: &ignored,
+            show_images,
+            cell: CellMetrics::default(),
+            image_base_dir: None,
+            max_diagram_rows: 36,
+            mermaid_cache_dir: Some("/tmp/sukima-mermaid"),
+        };
+
+        // 1. Loading state shows the raw mermaid code block with a `(rendering…)` header
+        //    and registers mermaid_blocks so the background renderer can replace it when ready.
+        let loading = render_markdown(md, base_opts(true), |_| ImageSlot::Loading);
+        assert_eq!(loading.mermaid_blocks.len(), 1);
+        let (key, src) = &loading.mermaid_blocks[0];
+        assert!(key.starts_with("mermaid://"));
+        assert_eq!(src, "flowchart LR\n  A --> B");
+        assert!(loading.placements.is_empty());
+        let plain_loading: String = loading.lines.iter().map(|l| strip_ansi(l)).collect();
+        assert!(plain_loading.contains("mermaid (rendering…)"));
+        assert!(plain_loading.contains("flowchart LR"));
+
+        // 2. Ready state emits a Kitty placement using the mermaid key.
+        let ready = render_markdown(md, base_opts(true), |_| {
+            ImageSlot::Ready(ImageDims {
+                width: 600,
+                height: 300,
+            })
+        });
+        assert_eq!(ready.placements.len(), 1);
+        assert_eq!(ready.placements[0].url, *key);
+        let plain_ready: String = ready.lines.iter().map(|l| strip_ansi(l)).collect();
+        assert!(plain_ready.contains("Mermaid diagram"));
+        assert!(!plain_ready.contains("flowchart LR"));
+
+        // 3. Failed state falls back to showing the raw fenced mermaid code block.
+        let failed = render_markdown(md, base_opts(true), |_| ImageSlot::Failed);
+        assert!(failed.placements.is_empty());
+        let plain_failed: String = failed.lines.iter().map(|l| strip_ansi(l)).collect();
+        assert!(plain_failed.contains("mermaid"));
+        assert!(plain_failed.contains("flowchart LR"));
+
+        // 4. Images OFF skips mermaid rendering and shows raw code block.
+        let off = render_markdown(md, base_opts(false), |_| {
+            ImageSlot::Ready(ImageDims {
+                width: 600,
+                height: 300,
+            })
+        });
+        assert!(off.placements.is_empty());
+        assert!(off.mermaid_blocks.is_empty());
+        let plain_off: String = off.lines.iter().map(|l| strip_ansi(l)).collect();
+        assert!(plain_off.contains("flowchart LR"));
     }
 }

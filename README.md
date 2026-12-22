@@ -19,7 +19,7 @@ Open a side-pane rift right next to your terminal or AI coding agent instead of 
   - **24-bit TrueColor** semantic badges using exact Linear & GitHub hex colors
   - **SGR underline styles** (colored dotted/curly underlines), italic, strikethrough
   - **OSC 8** clickable hyperlinks cleanly preserved across line wraps
-  - **Kitty Graphics Protocol** inline images (async download, cross-platform PNG/JPEG/WebP/GIF decoding, real pixel-aspect cell sizing, GPU texture cache)
+  - **Kitty Graphics Protocol** inline images & **Mermaid diagrams** (async download, cross-platform PNG/JPEG/WebP/GIF decoding, external `mmdc` Mermaid-to-PNG rendering with persistent disk cache & raw-code fallback, vertical viewport cropping, real pixel-aspect cell sizing, GPU texture cache)
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
   - **SGR 1006** mouse wheel scrolling + click-to-focus diff lines (`m` toggles for text selection)
 - **Rich PR Review, Linear & Markdown workflows**:
