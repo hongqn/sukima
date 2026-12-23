@@ -23,8 +23,8 @@ Open a side-pane rift right next to your terminal or AI coding agent instead of 
   - **OSC 52** clipboard copy (works seamlessly over remote SSH / Rex sessions)
   - **SGR 1006** mouse wheel scrolling + click-to-focus diff lines (`m` toggles for text selection)
 - **Rich PR Review, Linear & Markdown workflows**:
-  - **Full PR Review Mode**: `1` Overview, `2`/`d` interactive **Structured Diff** (line cursor, inline GitHub `reviewThreads`, multi-line `V` hunk range selection, local `[PENDING]` inline comments & thread replies via `$EDITOR`, and `R` batch **Approve / Request Changes / Comment** submit modal), `3` Checks — **prefetched concurrently in the background** with epoch/generation guards, manual `r` refresh by default (zero idle API load; optional background polling via `refresh_interval_secs`), and auto-revalidation of PR Diff/Checks when Overview updates
-  - **Linear Issues**: direct **GraphQL API** (via `LINEAR_API_KEY` or `linear auth token`) showing **`Blocked by`**, **`Blocking`**, **`Sub-issues`**, dedicated **`Pull Requests`** section with live PR status pills, and cycle-safe threaded comments
+  - **Full PR Review Mode**: `1` Overview (with live **Checks summary pill** in the header card), `2`/`d` interactive **Structured Diff** (line cursor, auto-folded lockfiles/generated files with `z` per-file fold toggle, `[test]`/`[gen]` file badges, inline GitHub `reviewThreads`, multi-line `V` hunk range selection, local `[PENDING]` inline comments & thread replies via `$EDITOR`, **`a` Send-to-Agent** straight into the companion Rex pane, and `R` batch **Approve / Request Changes / Comment** submit modal), `3` Checks (with pass/fail/pending status badge in the tab bar) — **prefetched concurrently in the background** with epoch/generation guards, manual `r` refresh by default (zero idle API load; optional background polling via `refresh_interval_secs`), and auto-revalidation of PR Diff/Checks when Overview updates
+  - **Linear Issues**: direct **GraphQL API** (via `LINEAR_API_KEY` or `linear auth token`) showing **color label pills**, **`Blocked by`**, **`Blocking`**, **`Sub-issues`**, dedicated **`Pull Requests`** section with live PR status pills, and cycle-safe threaded comments
   - **Markdown viewer**: view local `.md` files (`sukima README.md`, `file:///.../plan.md#L15`, with **2s live-reload**, relative Kitty inline images, and `e` to edit in `$EDITOR`) and GitHub `blob/.../*.md` files (works on private repos via `gh`)
   - `[` / `]` jump between comments or review threads, `t` toggle collapsed bot/noise comments (or resolved review threads in Diff)
   - `O` / `:` / `Ctrl-k` Quick Jump Command Palette (`DEV-1234`, bare `1234`, `#42`, `PR#42`, `issue#42`, `owner/repo!42`, `README.md`, URL, or fuzzy search over linked/recent items), `l` floating linked-items picker, `Backspace` navigates back (persisted across invocations)
@@ -88,9 +88,9 @@ sukima doctor
 | `g` / `G` | Top / bottom |
 | `]` / `[` | Next / previous comment |
 | `1` / `2` (`d`) / `3` | PR tabs: Overview / Diff / Checks |
-| `f` | Floating Changed Files modal with diffstat bars & review counts (PR Diff) |
-| `V` / `c` / `x` / `C` (Diff) | Multi-line range select / add-reply-edit inline draft / delete draft / top-level PR comment |
-| `R` (PR) | Floating Review modal (`1`/`2`/`3`: Comment/Approve/Request Changes, `e`: edit, `d`: delete, `S`: submit) |
+| `f` / `z` | Floating Changed Files modal (with diffstat, `[test]`/`[gen]` badges & review counts) / fold-unfold current file (PR Diff) |
+| `V` / `c` / `a` / `x` / `C` (Diff) | Multi-line range select / inline draft / send selection to Agent pane / delete draft / top-level PR comment |
+| `R` (PR) | Floating Review modal (`1`/`2`/`3`: Comment/Approve/Request Changes, `e`: edit, `d`: delete, `a`: send notes to Agent, `S`: submit) |
 | `/` / `n` / `N` / `Esc` | Live floating incremental search / next / prev / cancel & restore scroll |
 | `O` / `:` / `Ctrl-k` | Floating **Quick Jump Command Palette** (ID, URL, or fuzzy filter over linked & recent items) |
 | `l` / `Backspace` | Floating linked Issue / PR / `.md` picker / go back in history |

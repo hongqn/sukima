@@ -51,6 +51,9 @@ network, environment, clock, stdout, or threads.
    regardless of how a byte stream is chunked, handles truncated/malformed escape sequences without
    panicking, and keeps its internal buffer strictly bounded.
 8. **Pure core**: `sukima-core` has `#![forbid(unsafe_code)]` and clippy-enforced IO bans.
+9. **Single-source-of-truth Rex environment**: all `REX_BLOCK` / `REX_SESSION` / `REX_SERVER`
+   lookups and local-vs-remote Rex GUI client detection live exclusively in `crates/sukima/src/rex_env.rs`
+   (enforced by an automated source-tree test).
 
 ## Assurance
 
@@ -67,6 +70,8 @@ checks evolve.
 | Valid Kitty framing & geometry | `calc_cell_box`, `encode_transmit_chunks`, viewport filter | Kani `cell_box_never_overflows_or_exceeds_bounds`, `kitty_chunks_roundtrip_and_terminate`; unit tests |
 | Chunk-invariant input parsing | `InputParser` bounded state machine | `proptest` arbitrary chunk-split equivalence & adversarial bytes; unit tests; mutants |
 | Pure, unsafe-free core | `crates/sukima-core/clippy.toml` + `#![forbid(unsafe_code)]` | `cargo xtask verify` (clippy `-D warnings`) |
+| Single-source Rex env & remote forwarding | `crates/sukima/src/rex_env.rs` + `pane::is_remote_rex_client_json` | Source guardrail unit test; remote Rex `browser` e2e test |
+| Interactive TUI & Mermaid runtime loop | DEC 2026 sync frames + `mmdc` disk cache + Kitty graphics | Real PTY interactive e2e test (`crates/sukima/tests/e2e.rs`) + `--dump-frame` |
 
 ### Assumed, not checked
 

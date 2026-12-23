@@ -8,7 +8,8 @@ together: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 `cargo xtask verify` (fmt, clippy `-D warnings`, all tests) is done-or-not: a change is done when
 it is green. The pre-commit hook runs it after gitleaks; run `cargo xtask hooks` once per clone.
-`cargo xtask fmt` formats.
+`cargo xtask fmt` formats. `cargo xtask deploy` verifies once, builds release once, installs
+locally, and pushes to any remote Rex hosts configured in `~/.config/sukima/deploy.toml`.
 
 Tight loops: `cargo test -p sukima-core` (pure core, <1 s), `cargo test -p sukima --test e2e` (real
 binary against fake `gh`/`linear`/`rex` CLIs and local HTTP server).
@@ -41,15 +42,18 @@ Kani proof, or TLA+ model invariant), watch it fail, then fix.
   - `ansi.rs`: CJK width-aware wrapping and search highlighting that preserve SGR and OSC 8 links.
   - `markdown.rs` / `render.rs`: `pulldown-cmark` renderer, Unicode tables, PR/Issue/Linear cards,
     cycle-safe threaded comment ordering, diff file parser & indexer.
-  - `kitty.rs`: Kitty Graphics Protocol 4096-byte chunk encoder, pixel-aspect cell sizing, DEC 2026
-    atomic frame assembly & viewport placement bounds.
-  - `pane.rs`: pure split-pane reuse & layout plan (never closes the last block in a window).
-  - `app.rs`: Elm-style TUI state machine (`AppState::handle(Event) -> Vec<Effect>`) with monotonic
-    `TargetEpoch` / `RequestGen` guarding against stale async responses.
+  - `kitty.rs`: Kitty Graphics Protocol 4096-byte chunk encoder, pixel-aspect cell sizing, vertical
+    source-rect viewport cropping, DEC 2026 atomic frame assembly & placement bounds.
+  - `pane.rs`: pure split-pane reuse & layout plan (never closes the last block in a window),
+    companion Agent pane selection, and local-vs-remote Rex GUI client detection.
+  - `app/`: Elm-style TUI state machine (`mod.rs` state & transitions, `input.rs` key/mouse
+    routing, `overlay.rs` floating modals, `chrome.rs` header/footer bars, `tests.rs`) with
+    monotonic `TargetEpoch` / `RequestGen` guarding against stale async responses.
 - `crates/sukima/`: imperative shell, single binary (`sukima`). Runs `gh`, `@schpet/linear-cli`,
-  Linear GraphQL HTTP API, `delta`, `rex`/`tmux`, Chrome AppleScript tab dedup, `crossterm` TUI,
-  cross-platform `image` decoding, `setup`, and `doctor`. `unsafe` lives only in `tty_size.rs`
-  (`ioctl(TIOCGWINSZ)`), with `// SAFETY:` comments.
+  Linear GraphQL HTTP API, `delta`, `mmdc` (with disk cache), `rex`/`tmux` (via single-source
+  `rex_env.rs`), Chrome AppleScript tab dedup + remote Rex forwarding, `crossterm` TUI (plus
+  `--dump-frame` headless preview), cross-platform `image` decoding, `setup`, and `doctor`.
+  `unsafe` lives only in `tty_size.rs` (`ioctl(TIOCGWINSZ)`), with `// SAFETY:` comments.
 - `spec/`: TLA+ model (`ViewerState.tla`, `Fixed.cfg`, `Naive.cfg`).
 - `integrations/`: minimal thin Lua glue for Rex and Hammerspoon.
 - `xtask/`: repository automation.
