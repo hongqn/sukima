@@ -31,6 +31,18 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
+    /// Render one headless TUI frame (header + body + footer) and exit (for inspection/testing).
+    #[arg(long)]
+    dump_frame: bool,
+
+    /// Terminal width in columns for `--dump-frame` (default 100).
+    #[arg(long, default_value_t = 100)]
+    cols: u16,
+
+    /// Terminal height in rows for `--dump-frame` (default 36).
+    #[arg(long, default_value_t = 36)]
+    rows: u16,
+
     #[command(subcommand)]
     command: Option<Commands>,
 
@@ -251,7 +263,11 @@ fn run() -> Result<(), String> {
             };
             let cfg = load_config(&cfg_path)?;
             let (target, cwd_repo) = resolve_cli_target(&raw, &cfg.default_linear_workspace, true)?;
-            tui::run_viewer(target, cfg, cwd_repo)
+            if cli.dump_frame {
+                tui::run_dump_frame(target, cfg, cwd_repo, cli.cols, cli.rows)
+            } else {
+                tui::run_viewer(target, cfg, cwd_repo)
+            }
         }
     }
 }

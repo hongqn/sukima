@@ -41,6 +41,63 @@ pub fn run_viewer(
     run_interactive(target, config, cwd_github_repo)
 }
 
+/// Render a single full headless TUI frame (top bar + rendered doc + bottom bar) to stdout.
+///
+/// Useful for automated UI verification and visual inspection without spawning a Rex pane.
+pub fn run_dump_frame(
+    target: Target,
+    config: Config,
+    cwd_github_repo: Option<(String, String)>,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let cols = cols.max(40);
+    let rows = rows.max(12);
+    let (mut app, init_effects) = AppState::new(
+        target,
+        config.clone(),
+        Vec::new(),
+        cols,
+        rows,
+        CellMetrics::default(),
+        now_unix(),
+    );
+    app.set_cwd_github_repo(cwd_github_repo);
+    app.set_mermaid_cache_dir(
+        crate::mermaid::mermaid_cache_dir()
+            .to_str()
+            .map(str::to_owned),
+    );
+
+    // Execute Overview and (for PRs) Checks fetches synchronously so the dumped frame
+    // includes the full card and Checks summary pill.
+    for eff in init_effects {
+        if let Effect::FetchTab {
+            epoch,
+            generation,
+            target,
+            tab,
+            cols,
+            rows,
+        } = eff
+            && matches!(tab, Tab::Overview | Tab::Checks)
+        {
+            let result = fetch_tab(&target, tab, cols, rows, &config);
+            let _ = app.handle(AppEvent::FetchCompleted {
+                epoch,
+                generation,
+                tab,
+                result,
+            });
+        }
+    }
+
+    let frame = app.render_frame(|_| None);
+    let cleaned = sukima_core::ansi::clean_pty_text(&frame);
+    println!("{cleaned}");
+    Ok(())
+}
+
 fn run_static(target: Target, config: Config) -> Result<(), String> {
     let payload = fetch_tab(&target, Tab::Overview, 100, 40, &config)?;
     let ignored = config.ignored_prefixes();

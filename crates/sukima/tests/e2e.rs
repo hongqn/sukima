@@ -565,3 +565,274 @@ EOF
         "stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn dump_frame_renders_full_pr_tui_chrome_and_checks_summary_pill() {
+    let tmp = TempDir::new("dump-frame");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    write_exec(
+        &bin_dir,
+        "gh",
+        r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
+  printf '✓  Verify  12s  https://github.com/acme/repo/actions/runs/1\n'
+  printf 'X  e2e  5s  https://github.com/acme/repo/actions/runs/2\n'
+  exit 1
+fi
+cat <<'EOF'
+{
+  "number": 77,
+  "title": "Headless TUI preview test",
+  "state": "OPEN",
+  "isDraft": false,
+  "url": "https://github.com/acme/repo/pull/77",
+  "author": { "login": "alice" },
+  "baseRefName": "main",
+  "headRefName": "feat/dump",
+  "additions": 20,
+  "deletions": 4,
+  "changedFiles": 2,
+  "labels": [],
+  "reviewDecision": "",
+  "body": "Body text",
+  "createdAt": "2026-06-15T00:00:00Z",
+  "comments": [],
+  "reviews": []
+}
+EOF
+"#,
+    );
+
+    let out = Command::new(sukima_bin())
+        .args([
+            "--dump-frame",
+            "--cols",
+            "120",
+            "--rows",
+            "30",
+            "https://github.com/acme/repo/pull/77",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plain = sukima_core::ansi::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert!(
+        plain.contains("Headless TUI preview test"),
+        "plain:\n{plain}"
+    );
+    assert!(plain.contains("1/2 checks failed"), "plain:\n{plain}");
+    assert!(plain.contains("o  Web"), "plain:\n{plain}");
+}
+
+#[test]
+fn browser_command_forwards_remote_rex_session_via_rex_open() {
+    let tmp = TempDir::new("remote-rex-browser");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let rex_log = tmp.path().join("rex.log");
+
+    write_exec(
+        &bin_dir,
+        "rex",
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{}"
+for arg in "$@"; do
+  case "$arg" in
+    whoami)
+      echo '{{"session_id":"session:remote-1","block_id":"block:remote-b1"}}'
+      exit 0
+      ;;
+    client)
+      cat <<'EOF'
+{{
+  "clients": [
+    {{
+      "info": {{ "kind": "app", "name": "Rex" }},
+      "principal": {{ "transport": "tailscale" }},
+      "connection_state": "connected",
+      "session_ids": ["session:remote-1"]
+    }}
+  ]
+}}
+EOF
+      exit 0
+      ;;
+    open)
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#,
+            rex_log.display()
+        ),
+    );
+
+    let out = Command::new(sukima_bin())
+        .args(["browser", "https://github.com/acme/repo/pull/9"])
+        .env("REX_BLOCK", "block:remote-b1")
+        .env_remove("REX_SESSION")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Opened on client via Rex"),
+        "stdout: {stdout}"
+    );
+    let log = fs::read_to_string(&rex_log).unwrap();
+    assert!(
+        log.contains("open https://github.com/acme/repo/pull/9#sukima-browser"),
+        "rex.log:\n{log}"
+    );
+}
+
+#[test]
+fn interactive_pty_tui_renders_dec2026_mermaid_kitty_and_exits_cleanly() {
+    let python = if Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        "python3"
+    } else {
+        return;
+    };
+
+    let tmp = TempDir::new("pty-tui-e2e");
+    let bin_dir = tmp.path().join("bin");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // Fake `mmdc` that writes a valid 2x2 PNG (base64-decoded via python3) and logs invocations.
+    let mmdc_log = tmp.path().join("mmdc.log");
+    write_exec(
+        &bin_dir,
+        "mmdc",
+        &format!(
+            r#"#!/bin/sh
+echo "called" >> "{}"
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    shift
+    out="$1"
+  fi
+  shift
+done
+python3 -c 'import base64, sys; open(sys.argv[1], "wb").write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC"))' "$out"
+"#,
+            mmdc_log.display()
+        ),
+    );
+
+    let md_path = tmp.path().join("diagram.md");
+    fs::write(
+        &md_path,
+        "# PTY Verification\n\n```mermaid\nflowchart LR\n  A --> B\n```\n",
+    )
+    .unwrap();
+
+    // Drive `sukima` inside a real PTY, verify DEC 2026 frames + Kitty image transmit (`a=t`)
+    // + help overlay (`?`) + clean quit (`q`).
+    let driver = r#"
+import os, pty, select, subprocess, sys, time, fcntl, termios, struct
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 1000, 640))
+proc = subprocess.Popen(
+    [sys.argv[1], sys.argv[2]],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    close_fds=True,
+)
+os.close(slave)
+
+chunks = []
+deadline = time.monotonic() + 8.0
+sent_help = False
+sent_quit = False
+
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    joined = b"".join(chunks)
+    if not sent_help and b"a=t,f=100" in joined:
+        os.write(master, b"?")
+        sent_help = True
+    elif sent_help and not sent_quit and b"Keyboard Shortcuts" in joined:
+        os.write(master, b"\x1bq")
+        sent_quit = True
+    if proc.poll() is not None:
+        break
+
+if proc.poll() is None:
+    try:
+        os.write(master, b"q")
+    except OSError:
+        pass
+    proc.wait(timeout=3)
+
+os.close(master)
+out = b"".join(chunks)
+assert proc.returncode == 0, f"non-zero exit: {proc.returncode}, out={out[:400]!r}"
+assert b"\x1b[?2026h" in out and b"\x1b[?2026l" in out, f"missing DEC 2026 sync framing, out={out[:400]!r}"
+assert b"PTY Verification" in out, f"missing markdown title, out={out[:400]!r}"
+assert b"a=t,f=100" in out, f"missing Kitty Graphics transmit for Mermaid PNG, out={out[:400]!r}"
+assert b"Keyboard Shortcuts" in out, f"missing help overlay on `?`, out={out[:400]!r}"
+"#;
+
+    let out = Command::new(python)
+        .args(["-c", driver, sukima_bin(), &md_path.to_string_lossy()])
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                bin_dir.display()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "PTY driver failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Confirm fake mmdc ran once and cached the rendered PNG on disk.
+    let mmdc_calls = fs::read_to_string(&mmdc_log).unwrap();
+    assert_eq!(mmdc_calls.lines().count(), 1);
+    let cached_pngs: Vec<_> = fs::read_dir(cache_dir.join("sukima/mermaid"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+        .collect();
+    assert_eq!(cached_pngs.len(), 1);
+}
