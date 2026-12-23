@@ -94,6 +94,10 @@ pub enum AppEvent {
         ok: bool,
         message: String,
     },
+    /// Completed opening a URL/file in the browser or external app.
+    BrowserOpened {
+        message: String,
+    },
     /// Periodic background tick requesting a silent stale-while-revalidate refresh.
     PollTick,
 }
@@ -415,6 +419,10 @@ impl AppState {
                 } else {
                     Vec::new()
                 }
+            }
+            AppEvent::BrowserOpened { message } => {
+                self.status_msg = message;
+                Vec::new()
             }
             AppEvent::ReviewCommentDrafted {
                 draft_id,
@@ -3508,6 +3516,7 @@ fn render_footer_bar(
                 ("R", "Review"),
                 ("f", "Files"),
                 ("O", "Jump"),
+                ("o", "Web"),
                 ("?", "Help"),
             ])
         }
@@ -3520,6 +3529,7 @@ fn render_footer_bar(
                 ("l", "Links"),
                 ("O", "Jump"),
                 ("c", "Cmt"),
+                ("o", "Web"),
                 ("?", "Help"),
             ]),
             TargetKind::LinearIssue => keycaps(&[

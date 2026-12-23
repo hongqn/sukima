@@ -117,6 +117,64 @@ pub fn plan_open(
     }
 }
 
+/// Decide from `rex client ls --json` output whether the connected Rex GUI app
+/// serving this host (or `session_id`, when known) is on a remote machine.
+///
+/// Local GUI clients connect over a Unix domain socket (`principal.transport == "unix"`),
+/// whereas remote clients connect over Tailscale/TCP (`"tailscale"`, `"tcp"`, etc.).
+/// Returns `true` only when at least one matching connected `"app"` client is present
+/// and none of them uses `"unix"` transport.
+#[must_use]
+pub fn is_remote_rex_client_json(raw: &str, session_id: Option<&str>) -> bool {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(clients) = root.get("clients").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+
+    let app_clients: Vec<&serde_json::Value> = clients
+        .iter()
+        .filter(|c| {
+            c.pointer("/info/kind").and_then(serde_json::Value::as_str) == Some("app")
+                && c.get("connection_state")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|s| s == "connected")
+        })
+        .collect();
+
+    let relevant: Vec<&serde_json::Value> = if let Some(sid) = session_id.filter(|s| !s.is_empty())
+    {
+        let matched: Vec<&serde_json::Value> = app_clients
+            .iter()
+            .copied()
+            .filter(|c| {
+                c.get("session_ids")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|sids| sids.iter().any(|v| v.as_str().is_some_and(|s| s == sid)))
+            })
+            .collect();
+        if matched.is_empty() {
+            app_clients
+        } else {
+            matched
+        }
+    } else {
+        app_clients
+    };
+
+    if relevant.is_empty() {
+        return false;
+    }
+
+    let has_local_unix = relevant.iter().any(|c| {
+        c.pointer("/principal/transport")
+            .and_then(serde_json::Value::as_str)
+            == Some("unix")
+    });
+    !has_local_unix
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -241,5 +299,62 @@ mod tests {
         let anchor = plan_open_mask(&flags, Some(2), Some(2), &mut mask);
         assert_eq!(mask, [false, true]);
         assert_eq!(anchor, Some(0));
+    }
+
+    #[test]
+    fn detects_remote_vs_local_rex_app_clients() {
+        let local = r#"{
+            "clients": [
+                {
+                    "info": { "kind": "app", "name": "Rex" },
+                    "principal": { "transport": "unix" },
+                    "connection_state": "connected",
+                    "session_ids": ["session:local-1"]
+                }
+            ]
+        }"#;
+        assert!(!is_remote_rex_client_json(local, Some("session:local-1")));
+        assert!(!is_remote_rex_client_json(local, None));
+
+        let remote = r#"{
+            "clients": [
+                {
+                    "info": { "kind": "app", "name": "Rex" },
+                    "principal": { "transport": "tailscale" },
+                    "connection_state": "connected",
+                    "session_ids": ["session:remote-1"]
+                },
+                {
+                    "info": { "kind": "cli", "name": "rex" },
+                    "principal": { "transport": "unix" },
+                    "connection_state": "connected"
+                }
+            ]
+        }"#;
+        assert!(is_remote_rex_client_json(remote, Some("session:remote-1")));
+        assert!(is_remote_rex_client_json(remote, None));
+
+        // Mixed local + remote clients: scoped by session_id.
+        let mixed = r#"{
+            "clients": [
+                {
+                    "info": { "kind": "app" },
+                    "principal": { "transport": "unix" },
+                    "connection_state": "connected",
+                    "session_ids": ["session:local"]
+                },
+                {
+                    "info": { "kind": "app" },
+                    "principal": { "transport": "tailscale" },
+                    "connection_state": "connected",
+                    "session_ids": ["session:remote"]
+                }
+            ]
+        }"#;
+        assert!(!is_remote_rex_client_json(mixed, Some("session:local")));
+        assert!(is_remote_rex_client_json(mixed, Some("session:remote")));
+
+        assert!(!is_remote_rex_client_json("not json", None));
+        assert!(!is_remote_rex_client_json(r#"{"clients":[]}"#, None));
     }
 }

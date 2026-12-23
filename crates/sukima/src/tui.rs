@@ -456,7 +456,15 @@ fn dispatch_effects(
                     .and_then(|()| stdout.flush());
             }
             Effect::OpenBrowser(url) => {
-                let _ = open_in_browser(&url, &app.config);
+                let tx_clone = tx.clone();
+                let cfg = app.config.clone();
+                thread::spawn(move || {
+                    let message = match open_in_browser(&url, &cfg) {
+                        Ok(msg) => msg,
+                        Err(err) => err.chars().take(64).collect(),
+                    };
+                    let _ = tx_clone.send(RuntimeMsg::App(AppEvent::BrowserOpened { message }));
+                });
             }
             Effect::SetMouse(on) => {
                 let seq = if on {

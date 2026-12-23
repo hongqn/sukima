@@ -3,17 +3,92 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 use sukima_core::config::{BrowserMode, Config};
+use sukima_core::pane::is_remote_rex_client_json;
 use sukima_core::target::strip_browser_marker;
 #[cfg(target_os = "macos")]
 use sukima_core::target::{CanonicalKey, canonical_browser_key};
 
+fn in_rex_terminal() -> bool {
+    std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("REX_SESSION").is_some_and(|v| !v.is_empty())
+}
+
+fn is_remote_rex_client(rex_bin: &str) -> bool {
+    let session_id = std::env::var("REX_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let out = Command::new(rex_bin)
+                .args(["--timeout", "3s", "whoami", "--json"])
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+            val.get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+    let Ok(out) = Command::new(rex_bin)
+        .args(["--timeout", "3s", "client", "ls", "--json"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    is_remote_rex_client_json(&raw, session_id.as_deref())
+}
+
+fn open_via_rex(rex_bin: &str, arg: &str) -> Result<String, String> {
+    let out = Command::new(rex_bin)
+        .args(["--timeout", "8s", "open", arg])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("rex open failed: {e}"))?;
+    if out.status.success() {
+        Ok("Opened on client via Rex".to_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            Err("rex open failed".to_owned())
+        } else {
+            Err(format!("rex open: {msg}"))
+        }
+    }
+}
+
 /// Open `url` in a browser (reusing an existing Chrome tab on macOS when possible),
 /// or open a local `file://` Markdown file in the configured fallback Markdown app.
+///
+/// When running inside a remote Rex session (including remote macOS hosts like a Mac
+/// Studio accessed over Tailscale), forwards the open request back to the client
+/// machine via `rex open`.
 pub fn open_in_browser(url: &str, config: &Config) -> Result<String, String> {
     let clean = strip_browser_marker(url.trim());
     if clean.is_empty() {
         return Err("No URL available".to_owned());
     }
+
+    let remote_rex = if in_rex_terminal()
+        && let Some(rex) = find_bin("rex")
+    {
+        if cfg!(target_os = "macos") {
+            is_remote_rex_client(&rex).then_some(rex)
+        } else {
+            Some(rex)
+        }
+    } else {
+        None
+    };
 
     if let Some(file_path) = clean.strip_prefix("file://")
         && Path::new(file_path)
@@ -21,6 +96,9 @@ pub fn open_in_browser(url: &str, config: &Config) -> Result<String, String> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
     {
+        if let Some(rex) = &remote_rex {
+            return open_via_rex(rex, file_path);
+        }
         #[cfg(target_os = "macos")]
         {
             if !config.markdown_app_bundle.trim().is_empty() {
@@ -51,24 +129,16 @@ pub fn open_in_browser(url: &str, config: &Config) -> Result<String, String> {
         }
     }
 
+    if let Some(rex) = &remote_rex {
+        let marked = format!("{clean}#sukima-browser");
+        return open_via_rex(rex, &marked);
+    }
+
     let mode = config.browser;
 
-    // If running inside a remote Rex session (or on headless Linux with `rex` CLI),
-    // forward `#sukima-browser` to the local machine via `rex open`.
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (mode, BrowserMode::Auto);
-        if std::env::var_os("REX_SESSION").is_some()
-            && let Some(rex) = find_bin("rex")
-        {
-            let marked = format!("{clean}#sukima-browser");
-            let _ = Command::new(rex)
-                .args(["open", &marked])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            return Ok("Sent to local browser via Rex".to_owned());
-        }
         let opener = find_bin("xdg-open").ok_or_else(|| "xdg-open not found".to_owned())?;
         let _ = Command::new(opener)
             .arg(clean)
@@ -94,19 +164,6 @@ pub fn open_in_browser(url: &str, config: &Config) -> Result<String, String> {
                 .stderr(Stdio::null())
                 .spawn();
             return Ok("Opened in Chrome".to_owned());
-        }
-
-        // If inside a remote Rex session without Chrome locally, ask Rex to open on client.
-        if std::env::var_os("REX_SESSION").is_some()
-            && let Some(rex) = find_bin("rex")
-        {
-            let marked = format!("{clean}#sukima-browser");
-            let _ = Command::new(rex)
-                .args(["open", &marked])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            return Ok("Sent to browser via Rex".to_owned());
         }
 
         let _ = Command::new("/usr/bin/open")
