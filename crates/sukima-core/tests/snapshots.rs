@@ -110,6 +110,7 @@ fn snapshot_linear_issue_card_with_collapsed_and_threaded_comments() {
         now_unix: now,
         max_diagram_rows: 36,
         mermaid_cache_dir: None,
+        checks_summary: None,
     };
     let doc = render_linear_issue(&issue, ctx, |_| {
         ImageSlot::Ready(ImageDims {
@@ -171,6 +172,7 @@ fn snapshot_github_pr_card() {
         now_unix: now,
         max_diagram_rows: 36,
         mermaid_cache_dir: None,
+        checks_summary: None,
     };
     let doc = render_github_item(&pr, ctx, |_| ImageSlot::Loading);
     let plain: String = doc

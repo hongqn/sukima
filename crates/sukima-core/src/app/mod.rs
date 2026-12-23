@@ -21,7 +21,7 @@ use crate::kitty::{
     visible_placements,
 };
 use crate::markdown::ImageSlot;
-use crate::model::{DiffFile, LinkedItem, Tab, TabPayload};
+use crate::model::{DiffFile, LinkedItem, Tab, TabPayload, summarize_pr_checks};
 use crate::render::{
     RenderContext, RenderedDoc, render_github_item, render_linear_issue, render_markdown_doc,
 };
@@ -644,6 +644,10 @@ impl AppState {
         if tab == Tab::Diff {
             self.rendered_diff = None;
         }
+        // Refresh Overview card when Checks finish so the Checks summary pill updates immediately.
+        if tab == Tab::Checks && self.target.kind == TargetKind::GitHubPr {
+            self.rendered_cache[Tab::Overview.index()] = None;
+        }
         if had_cache && tab == self.active_tab {
             self.status_msg = "Updated".to_owned();
         } else if !had_cache
@@ -893,6 +897,15 @@ impl AppState {
             let cols = usize::from(self.cols);
             let body_rows = self.body_rows();
             let max_diagram_rows = body_rows.saturating_mul(2).clamp(48, 120) as u16;
+            let checks_summary = if tab == Tab::Overview && self.target.kind == TargetKind::GitHubPr
+            {
+                match &self.cache[Tab::Checks.index()] {
+                    Some(TabPayload::Text(raw)) => summarize_pr_checks(raw),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let ctx = RenderContext {
                 width: cols,
                 workspace: &self.target.linear_workspace,
@@ -904,6 +917,7 @@ impl AppState {
                 now_unix: self.now_unix,
                 max_diagram_rows,
                 mermaid_cache_dir: self.mermaid_cache_dir.as_deref(),
+                checks_summary: checks_summary.as_ref(),
             };
             let doc = match &self.cache[idx] {
                 Some(TabPayload::Linear(issue)) => render_linear_issue(issue, ctx, |u| {

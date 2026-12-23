@@ -55,6 +55,7 @@ fn run_static(target: Target, config: Config) -> Result<(), String> {
         now_unix: now_unix(),
         max_diagram_rows: 36,
         mermaid_cache_dir: None,
+        checks_summary: None,
     };
     match payload {
         TabPayload::Linear(issue) => {

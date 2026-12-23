@@ -145,6 +145,120 @@ pub struct GitHubTimelineEntry {
     pub review_state: String,
 }
 
+/// Aggregated status counts parsed from `gh pr checks` output.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CheckSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub skipped: usize,
+    pub failed_names: Vec<String>,
+}
+
+impl CheckSummary {
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.passed + self.failed + self.pending + self.skipped
+    }
+}
+
+/// Parse `gh pr checks` output (either ANSI TTY table or TSV lines) into a `CheckSummary`.
+///
+/// Returns `None` when no check rows are detected (e.g. `(No checks reported)`).
+#[must_use]
+pub fn summarize_pr_checks(raw: &str) -> Option<CheckSummary> {
+    let mut summary = CheckSummary::default();
+    for raw_line in raw.lines() {
+        let plain = strip_ansi(raw_line);
+        let trimmed = plain.trim();
+        if trimmed.is_empty() || trimmed.starts_with('(') {
+            continue;
+        }
+        // 1. TSV output from non-TTY `gh pr checks`: `name\tstatus\tduration\turl`
+        if trimmed.contains('\t') {
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 2 {
+                let name = cols[0].trim();
+                let status = cols[1].trim().to_ascii_lowercase();
+                match status.as_str() {
+                    "pass" | "passed" | "success" | "successful" => {
+                        summary.passed += 1;
+                        continue;
+                    }
+                    "fail" | "failed" | "failure" | "error" | "cancel" | "cancelled"
+                    | "canceled" | "timed_out" | "startup_failure" | "action_required" => {
+                        summary.failed += 1;
+                        if !name.is_empty() {
+                            summary.failed_names.push(name.to_owned());
+                        }
+                        continue;
+                    }
+                    "pending" | "in_progress" | "queued" | "expected" | "waiting" | "requested" => {
+                        summary.pending += 1;
+                        continue;
+                    }
+                    "skipping" | "skipped" | "neutral" | "stale" => {
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. TTY glyph output from `gh pr checks` (`✓  Name  12s  https://...`)
+        if let Some(rest) = trimmed
+            .strip_prefix("✓ ")
+            .or_else(|| trimmed.strip_prefix("✓\t"))
+            .or_else(|| trimmed.strip_prefix("✔ "))
+        {
+            if !rest.trim().is_empty() {
+                summary.passed += 1;
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("X ")
+            .or_else(|| trimmed.strip_prefix("X\t"))
+            .or_else(|| trimmed.strip_prefix("✗ "))
+            .or_else(|| trimmed.strip_prefix("✘ "))
+            .or_else(|| trimmed.strip_prefix("! "))
+        {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                summary.failed += 1;
+                let name = extract_tty_check_name(rest);
+                if !name.is_empty() {
+                    summary.failed_names.push(name.to_owned());
+                }
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("* ")
+            .or_else(|| trimmed.strip_prefix("*\t"))
+            .or_else(|| trimmed.strip_prefix("○ "))
+            .or_else(|| trimmed.strip_prefix("◌ "))
+        {
+            if !rest.trim().is_empty() {
+                summary.pending += 1;
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("-\t"))
+            && (rest.contains("  ") || rest.contains("http://") || rest.contains("https://"))
+        {
+            summary.skipped += 1;
+        }
+    }
+
+    (summary.total() > 0).then_some(summary)
+}
+
+fn extract_tty_check_name(rest: &str) -> &str {
+    let before_url = rest
+        .find("https://")
+        .or_else(|| rest.find("http://"))
+        .map_or(rest, |i| &rest[..i]);
+    before_url.split("  ").next().unwrap_or(before_url).trim()
+}
+
 /// Metadata for a changed file in a GitHub PR diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffFile {
@@ -1081,5 +1195,34 @@ mod tests {
         assert_eq!(links[0].target, "https://linear.app/acme/issue/DEV-15");
         assert_eq!(links[1].tag, "Blocks");
         assert_eq!(links[1].target, "https://linear.app/acme/issue/DEV-25");
+    }
+
+    #[test]
+    fn summarizes_pr_checks_in_tty_and_tsv_formats() {
+        let tty = "\
+Some checks were not successful
+1 failing, 1 pending, 2 successful, and 1 skipped checks
+
+✓  Verify (macos-latest)  45s  https://github.com/acme/repo/actions/runs/1
+✓  Verify (ubuntu-latest)  38s  https://github.com/acme/repo/actions/runs/2
+X  e2e  12s  https://github.com/acme/repo/actions/runs/3
+*  Kani Proofs  0s  https://github.com/acme/repo/actions/runs/4
+-  Optional Bench  0s  https://github.com/acme/repo/actions/runs/5
+";
+        let s = summarize_pr_checks(tty).expect("tty checks summary");
+        assert_eq!(s.passed, 2);
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.pending, 1);
+        assert_eq!(s.skipped, 1);
+        assert_eq!(s.total(), 5);
+        assert_eq!(s.failed_names, vec!["e2e"]);
+
+        let tsv = "clippy\tpass\t10s\thttps://example.com/1\nunit-tests\tfail\t5s\thttps://example.com/2\n";
+        let s2 = summarize_pr_checks(tsv).expect("tsv checks summary");
+        assert_eq!(s2.passed, 1);
+        assert_eq!(s2.failed, 1);
+        assert_eq!(s2.failed_names, vec!["unit-tests"]);
+
+        assert_eq!(summarize_pr_checks("(No checks reported)"), None);
     }
 }

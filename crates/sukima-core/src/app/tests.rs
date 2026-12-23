@@ -1068,3 +1068,56 @@ fn footer_bar_advertises_open_web_and_help_for_every_supported_target() {
         );
     }
 }
+
+#[test]
+fn pr_checks_arrival_updates_overview_card_and_tab_badge() {
+    let pr_target = Target::parse("https://github.com/acme/repo/pull/42", "");
+    let (mut app, _) = AppState::new(
+        pr_target,
+        Config::default(),
+        vec![],
+        120,
+        30,
+        CellMetrics::default(),
+        0,
+    );
+    let _ = app.handle(AppEvent::FetchCompleted {
+        epoch: app.epoch,
+        generation: app.tab_gen[Tab::Overview.index()],
+        tab: Tab::Overview,
+        result: Ok(TabPayload::GitHub(Box::new(crate::model::GitHubItem {
+            kind: TargetKind::GitHubPr,
+            number: 42,
+            title: "Ship outcome-first checks pill".into(),
+            url: "https://github.com/acme/repo/pull/42".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            author: "alice".into(),
+            created_at: "2026-12-23T00:00:00Z".into(),
+            review_decision: String::new(),
+            base_ref: "main".into(),
+            head_ref: "feat/checks".into(),
+            additions: 10,
+            deletions: 2,
+            changed_files: 1,
+            labels: Vec::new(),
+            body: "Summary".into(),
+            timeline: Vec::new(),
+        }))),
+    });
+
+    // Background Checks prefetch completes with 1 failing check.
+    let _ = app.handle(AppEvent::FetchCompleted {
+        epoch: app.epoch,
+        generation: app.tab_gen[Tab::Checks.index()],
+        tab: Tab::Checks,
+        result: Ok(TabPayload::Text(
+            "✓  Verify  30s  https://example.com/1\nX  e2e  10s  https://example.com/2\n".into(),
+        )),
+    });
+
+    let frame = strip_ansi(&app.render_frame(|_| None));
+    assert!(frame.contains("✗ 1/2 checks failed"));
+    assert!(frame.contains("e2e"));
+    assert!(frame.contains("3 Checks ✗1"));
+}

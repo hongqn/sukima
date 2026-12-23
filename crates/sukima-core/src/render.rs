@@ -8,7 +8,7 @@ use crate::ansi::{
 use crate::config::Config;
 use crate::kitty::{CellMetrics, ImagePlacement};
 use crate::markdown::{ImageSlot, MarkdownOpts, render_markdown};
-use crate::model::{GitHubItem, LinearComment, LinearIssue, MarkdownDoc};
+use crate::model::{CheckSummary, GitHubItem, LinearComment, LinearIssue, MarkdownDoc};
 use crate::target::{Target, TargetKind};
 use std::collections::BTreeSet;
 
@@ -214,6 +214,7 @@ pub struct RenderContext<'a> {
     pub now_unix: i64,
     pub max_diagram_rows: u16,
     pub mermaid_cache_dir: Option<&'a str>,
+    pub checks_summary: Option<&'a CheckSummary>,
 }
 
 /// Render a local or GitHub Markdown document with a compact header card.
@@ -670,6 +671,51 @@ where
             item.head_ref, item.base_ref, item.additions, item.deletions, item.changed_files
         );
         push_card_lines(&mut doc.lines, &meta, inner_w);
+
+        if let Some(cs) = ctx.checks_summary
+            && cs.total() > 0
+        {
+            let total = cs.total();
+            let checks_line = if cs.failed > 0 {
+                let badge = pill(
+                    &format!("✗ {}/{total} checks failed", cs.failed),
+                    Some("#f07178"),
+                    (240, 113, 120),
+                );
+                if cs.failed_names.is_empty() {
+                    badge
+                } else {
+                    let preview: Vec<&str> =
+                        cs.failed_names.iter().take(2).map(String::as_str).collect();
+                    let extra = cs.failed_names.len().saturating_sub(preview.len());
+                    let suffix = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    format!("{badge}  {C_MUTED}{}{suffix}{RST}", preview.join(", "))
+                }
+            } else if cs.pending > 0 {
+                pill(
+                    &format!("◌ {}/{total} passed · {} pending", cs.passed, cs.pending),
+                    Some("#ebcb8b"),
+                    (235, 203, 139),
+                )
+            } else if cs.skipped > 0 {
+                pill(
+                    &format!("✓ {}/{total} passed · {} skipped", cs.passed, cs.skipped),
+                    Some("#2da44e"),
+                    (45, 164, 78),
+                )
+            } else {
+                pill(
+                    &format!("✓ {}/{total} checks passed", cs.passed),
+                    Some("#2da44e"),
+                    (45, 164, 78),
+                )
+            };
+            push_card_lines(&mut doc.lines, &checks_line, inner_w);
+        }
     }
 
     if !item.labels.is_empty() {
@@ -964,6 +1010,7 @@ mod tests {
             now_unix: 0,
             max_diagram_rows: 36,
             mermaid_cache_dir: None,
+            checks_summary: None,
         };
         let doc = render_linear_issue(&issue, ctx, |_| ImageSlot::Failed);
         let plain: String = doc

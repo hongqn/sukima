@@ -6,7 +6,7 @@ use crate::ansi::{
     styled_width,
 };
 use crate::diff::PendingReview;
-use crate::model::{Tab, TabPayload};
+use crate::model::{Tab, TabPayload, summarize_pr_checks};
 use crate::target::{Target, TargetKind};
 
 #[allow(clippy::too_many_arguments)]
@@ -51,9 +51,37 @@ pub(super) fn render_header_bar(
         line.push_str("  ");
         for (k, t) in [("1", Tab::Overview), ("2", Tab::Diff), ("3", Tab::Checks)] {
             let mark = if loading[t.index()] && cache[t.index()].is_none() {
-                "◌"
+                " ◌".to_owned()
+            } else if t == Tab::Checks {
+                match &cache[Tab::Checks.index()] {
+                    Some(TabPayload::Text(raw)) => match summarize_pr_checks(raw) {
+                        Some(cs) if cs.failed > 0 => {
+                            if t == active_tab {
+                                format!(" ✗{}", cs.failed)
+                            } else {
+                                format!(" {C_RED}✗{}{C_MUTED}", cs.failed)
+                            }
+                        }
+                        Some(cs) if cs.pending > 0 => {
+                            if t == active_tab {
+                                format!(" ◌{}", cs.pending)
+                            } else {
+                                format!(" {C_YELLOW}◌{}{C_MUTED}", cs.pending)
+                            }
+                        }
+                        Some(_) => {
+                            if t == active_tab {
+                                " ✓".to_owned()
+                            } else {
+                                format!(" {C_GREEN}✓{C_MUTED}")
+                            }
+                        }
+                        None => String::new(),
+                    },
+                    _ => String::new(),
+                }
             } else {
-                ""
+                String::new()
             };
             if t == active_tab {
                 line.push_str(&format!(
