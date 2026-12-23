@@ -1,51 +1,12 @@
 //! Smart browser opening with macOS Chrome tab deduplication and remote Rex forwarding.
 
+use crate::rex_env::{in_rex_terminal, is_remote_rex_client};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use sukima_core::config::{BrowserMode, Config};
-use sukima_core::pane::is_remote_rex_client_json;
 use sukima_core::target::strip_browser_marker;
 #[cfg(target_os = "macos")]
 use sukima_core::target::{CanonicalKey, canonical_browser_key};
-
-fn in_rex_terminal() -> bool {
-    std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("REX_SESSION").is_some_and(|v| !v.is_empty())
-}
-
-fn is_remote_rex_client(rex_bin: &str) -> bool {
-    let session_id = std::env::var("REX_SESSION")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let out = Command::new(rex_bin)
-                .args(["--timeout", "3s", "whoami", "--json"])
-                .stdin(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-            val.get("session_id")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-
-    let Ok(out) = Command::new(rex_bin)
-        .args(["--timeout", "3s", "client", "ls", "--json"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    is_remote_rex_client_json(&raw, session_id.as_deref())
-}
 
 fn open_via_rex(rex_bin: &str, arg: &str) -> Result<String, String> {
     let out = Command::new(rex_bin)

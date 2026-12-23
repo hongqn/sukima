@@ -4,6 +4,7 @@
 //! the last remaining block in a window or anchor on a closed block.
 
 use crate::browser::find_bin;
+use crate::rex_env::{in_rex_terminal, resolve_current_rex_session, rex_block, rex_cmd};
 use serde_json::Value;
 use std::process::{Command, Stdio};
 use sukima_core::config::{Config, MuxMode};
@@ -24,8 +25,7 @@ pub fn open_in_pane(
         MuxMode::Tmux => MuxMode::Tmux,
         MuxMode::Auto => {
             if session.is_some_and(|s| !s.is_empty())
-                || std::env::var_os("REX_SESSION").is_some()
-                || std::env::var_os("REX_BLOCK").is_some()
+                || in_rex_terminal()
                 || (cfg!(target_os = "macos")
                     && find_bin("rex").is_some()
                     && std::env::var_os("TMUX").is_none())
@@ -73,7 +73,7 @@ fn open_in_rex(
         }
     };
 
-    let env_rex_block = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
+    let env_rex_block = rex_block();
     let effective_anchor = anchor_block.filter(|s| !s.is_empty()).or_else(|| {
         if session.is_none_or(str::is_empty) {
             env_rex_block.as_deref()
@@ -196,99 +196,6 @@ fn open_in_rex(
         ));
     }
     Ok(())
-}
-
-fn rex_cmd(rex_bin: &str, server_label: &str) -> Command {
-    let mut cmd = Command::new(rex_bin);
-    cmd.env_remove("REX_SERVER")
-        .env_remove("REX_SESSION")
-        .env_remove("REX_BLOCK");
-    if !server_label.is_empty() && server_label != "local" {
-        cmd.args(["-S", server_label]);
-    }
-    cmd
-}
-
-fn resolve_current_rex_session(rex_bin: &str) -> Result<(String, String), String> {
-    if let Ok(sid) = std::env::var("REX_SESSION")
-        && !sid.is_empty()
-    {
-        let srv = std::env::var("REX_SERVER").unwrap_or_else(|_| "local".to_owned());
-        return Ok((srv, sid));
-    }
-
-    // When running inside a Rex terminal pane, Rex sets `REX_BLOCK` (not `REX_SESSION`).
-    // Query `rex whoami --json` so we target the caller's own session instead of
-    // hijacking whichever Rex window happens to have GUI focus.
-    if std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
-        && let Ok(out) = Command::new(rex_bin)
-            .args(["--timeout", "4s", "whoami", "--json"])
-            .stdin(Stdio::null())
-            .output()
-        && out.status.success()
-        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
-        && let Some(sid) = val
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    {
-        let srv = std::env::var("REX_SERVER").unwrap_or_else(|_| "local".to_owned());
-        return Ok((srv, sid.to_owned()));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                r#"tell application "Rex" to get id of current session"#,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("osascript failed: {e}"))?;
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let Some((host_uuid, sid)) = raw.split_once('/') else {
-            return Err(format!(
-                "Could not determine current Rex session: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        };
-
-        // Match host_uuid against `rex hosts --json` (no dependency on private caches).
-        if let Ok(rh) = rex_cmd(rex_bin, "local")
-            .args(["hosts", "--json"])
-            .stdin(Stdio::null())
-            .output()
-            && rh.status.success()
-            && let Ok(val) = serde_json::from_slice::<Value>(&rh.stdout)
-        {
-            for item in val
-                .get("hosts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(h) = item.get("host") {
-                    let hid = h
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim_start_matches("host:");
-                    let label = h.get("label").and_then(Value::as_str).unwrap_or("");
-                    if hid.eq_ignore_ascii_case(host_uuid) && !label.is_empty() {
-                        return Ok((label.to_owned(), sid.to_owned()));
-                    }
-                }
-            }
-        }
-        Ok(("local".to_owned(), sid.to_owned()))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = rex_bin;
-        Err("REX_SESSION not set and --session not provided".to_owned())
-    }
 }
 
 fn parse_rex_target_window(view: &Value, anchor_block: Option<&str>) -> Result<WindowView, String> {

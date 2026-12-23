@@ -5,6 +5,7 @@ mod doctor;
 mod mermaid;
 mod mux;
 mod provider;
+mod rex_env;
 mod setup;
 mod tty_size;
 mod tui;

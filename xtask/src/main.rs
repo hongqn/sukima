@@ -11,6 +11,8 @@
 //!   (`Fixed.cfg` must pass, `Naive.cfg` must fail).
 //! - `cargo xtask install`: verify, build release, install `~/.local/bin/sukima`.
 //! - `cargo xtask install-remote <host>`: install `sukima` onto a Rex host.
+//! - `cargo xtask deploy`: verify once, build release once, install locally and to all
+//!   hosts configured in `~/.config/sukima/deploy.toml` (`hosts = ["studio"]`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -29,8 +31,9 @@ fn main() -> ExitCode {
         ("model", _) => model(),
         ("install", _) => install(),
         ("install-remote", Some(host)) => install_remote(&host),
+        ("deploy", _) => deploy(),
         _ => Err(
-            "usage: cargo xtask <fmt|verify|hooks|mutants|kani|model|install|install-remote HOST>"
+            "usage: cargo xtask <fmt|verify|hooks|mutants|kani|model|install|install-remote HOST|deploy>"
                 .into(),
         ),
     };
@@ -234,13 +237,55 @@ fn model() -> Result {
 }
 
 fn install() -> Result {
-    let home = PathBuf::from(env::var("HOME").map_err(|_| "HOME is not set")?);
-    let bin = home.join(".local/bin");
     verify()?;
+    build_release()?;
+    install_local_binary()
+}
+
+fn install_remote(host: &str) -> Result {
+    let rex = which("rex")?;
+    let session = rex_session(&rex, host)?;
+    verify()?;
+    build_release()?;
+    push_remote_binary(&rex, host, &session)
+}
+
+fn deploy() -> Result {
+    let hosts = configured_deploy_hosts();
+    let rex = if hosts.is_empty() {
+        None
+    } else {
+        Some(which("rex")?)
+    };
+    let mut sessions = Vec::with_capacity(hosts.len());
+    if let Some(rex_bin) = &rex {
+        for host in &hosts {
+            sessions.push((host.clone(), rex_session(rex_bin, host)?));
+        }
+    }
+
+    verify()?;
+    build_release()?;
+    install_local_binary()?;
+
+    if let Some(rex_bin) = &rex {
+        for (host, session) in &sessions {
+            push_remote_binary(rex_bin, host, session)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_release() -> Result {
     run(
         &cargo(),
         &["build", "--release", "--package", "sukima", "--quiet"],
-    )?;
+    )
+}
+
+fn install_local_binary() -> Result {
+    let home = PathBuf::from(env::var("HOME").map_err(|_| "HOME is not set")?);
+    let bin = home.join(".local/bin");
     fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
     let staged = bin.join(".sukima.new");
     fs::copy(root().join("target/release/sukima"), &staged).map_err(|e| e.to_string())?;
@@ -249,34 +294,85 @@ fn install() -> Result {
     Ok(())
 }
 
-fn install_remote(host: &str) -> Result {
-    let rex = which("rex")?;
-    let session = rex_session(&rex, host)?;
-    verify()?;
-    run(
-        &cargo(),
-        &["build", "--release", "--package", "sukima", "--quiet"],
-    )?;
-    on_host(&rex, host, &session, "mkdir -p ~/.local/bin")?;
+fn push_remote_binary(rex: &str, host: &str, session: &str) -> Result {
+    on_host(rex, host, session, "mkdir -p ~/.local/bin")?;
     let binary = root().join("target/release/sukima");
     run(
-        &rex,
+        rex,
         &[
             "cp",
             "-s",
-            &session,
+            session,
             &binary.to_string_lossy(),
             &format!("{host}:.local/bin/sukima"),
         ],
     )?;
     on_host(
-        &rex,
+        rex,
         host,
-        &session,
+        session,
         "chmod 755 ~/.local/bin/sukima && ~/.local/bin/sukima --version >/dev/null",
     )?;
     eprintln!("== installed sukima on {host}");
     Ok(())
+}
+
+/// Read remote host labels from `~/.config/sukima/deploy.toml` (supports `hosts = ["a", "b"]`).
+fn configured_deploy_hosts() -> Vec<String> {
+    let path = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|base| base.join("sukima/deploy.toml"));
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_deploy_hosts(&raw)
+}
+
+fn parse_deploy_hosts(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_hosts = false;
+    for line in raw.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let body = if let Some(rest) = stripped.strip_prefix("hosts") {
+            let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            in_hosts = true;
+            rhs.trim()
+        } else if in_hosts {
+            stripped
+        } else {
+            continue;
+        };
+        let mut chars = body.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '"' || ch == '\'' {
+                let mut item = String::new();
+                for c in chars.by_ref() {
+                    if c == ch {
+                        break;
+                    }
+                    item.push(c);
+                }
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            } else if ch == ']' {
+                in_hosts = false;
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn rex_session(rex: &str, host: &str) -> Result<String> {
