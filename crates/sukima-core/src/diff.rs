@@ -343,6 +343,82 @@ pub struct DiffSelection {
     pub context_snippet: Vec<String>,
 }
 
+/// High-level review category for a changed file in a PR diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiffFileCategory {
+    Code,
+    Test,
+    Generated,
+}
+
+impl DiffFileCategory {
+    #[must_use]
+    pub const fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Code => None,
+            Self::Test => Some("test"),
+            Self::Generated => Some("gen"),
+        }
+    }
+}
+
+/// Classify a diff path into core code, test, or generated/lockfile noise.
+#[must_use]
+pub fn classify_diff_file(path: &str) -> DiffFileCategory {
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+
+    let is_lockfile = matches!(
+        file_name,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "uv.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "podfile.lock"
+            | "package.resolved"
+    );
+    let is_generated = is_lockfile
+        || lower.ends_with(".snap")
+        || lower.ends_with(".snap.new")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".pb.go")
+        || lower.ends_with(".pb.rs")
+        || lower.contains(".generated.")
+        || lower.ends_with(".gen.go")
+        || lower.starts_with("vendor/")
+        || lower.contains("/vendor/")
+        || lower.contains("/snapshots/")
+        || lower.contains("/__snapshots__/");
+    if is_generated {
+        return DiffFileCategory::Generated;
+    }
+
+    let is_test = lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/__tests__/")
+        || file_name == "tests.rs"
+        || file_name.starts_with("test_")
+        || file_name.contains("_test.")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.");
+    if is_test {
+        return DiffFileCategory::Test;
+    }
+
+    DiffFileCategory::Code
+}
+
 /// Rendered structured diff view ready for viewport slicing and cursor interaction.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderedDiff {
@@ -356,6 +432,8 @@ pub struct RenderedDiff {
     pub draft_lines: BTreeMap<u64, usize>,
     /// Number of hidden resolved threads when `hide_resolved` is enabled.
     pub hidden_resolved: usize,
+    /// Number of folded files (auto-folded generated/lockfiles or manually folded via `z`).
+    pub folded_files: usize,
 }
 
 /// Parse a unified `git diff` / `gh pr diff` string into structured files, hunks, and numbered lines.
@@ -854,6 +932,32 @@ pub fn render_diff_doc(
     hide_resolved: bool,
     now_unix: i64,
 ) -> RenderedDiff {
+    render_diff_doc_with_folds(
+        files,
+        threads,
+        pending,
+        width,
+        hide_resolved,
+        now_unix,
+        &BTreeMap::new(),
+    )
+}
+
+/// Render a structured diff with optional per-file fold overrides (`path -> folded`).
+///
+/// Generated/lockfile diffs (`DiffFileCategory::Generated`) are auto-folded when
+/// `hide_resolved` is enabled unless they carry active review threads/drafts or
+/// have been explicitly expanded in `fold_overrides`.
+#[must_use]
+pub fn render_diff_doc_with_folds(
+    files: &[ParsedDiffFile],
+    threads: &[ReviewThread],
+    pending: &PendingReview,
+    width: usize,
+    hide_resolved: bool,
+    now_unix: i64,
+    fold_overrides: &BTreeMap<String, bool>,
+) -> RenderedDiff {
     let width = width.saturating_sub(2).max(28);
     let mut out = RenderedDiff::default();
 
@@ -928,6 +1032,21 @@ pub fn render_diff_doc(
         let start_row = out.lines.len();
         out.file_lines.insert(file.path.clone(), start_row);
 
+        let category = classify_diff_file(&file.path);
+        let has_active_annotations = threads
+            .iter()
+            .any(|t| t.path == file.path && !(hide_resolved && t.is_resolved))
+            || pending.comments.iter().any(|c| match &c.target {
+                PendingCommentTarget::Inline { path, .. }
+                | PendingCommentTarget::ThreadReply { path, .. } => path == &file.path,
+            });
+        let is_folded = match fold_overrides.get(&file.path).copied() {
+            Some(v) => v,
+            None => {
+                hide_resolved && category == DiffFileCategory::Generated && !has_active_annotations
+            }
+        };
+
         // File header bar
         let stats = format!(
             "{C_GREEN}+{}{RST} {C_RED}-{}{RST}",
@@ -938,7 +1057,17 @@ pub fn render_diff_doc(
         } else {
             file.path.clone()
         };
-        let header_inner = format!("{BOLD}{C_CYAN}{title_str}{RST}  {stats}");
+        let cat_tag = match category.badge() {
+            Some("gen") => format!("  {DIM}{C_MUTED}[gen]{RST}"),
+            Some("test") => format!("  {DIM}{C_CYAN}[test]{RST}"),
+            _ => String::new(),
+        };
+        let fold_tag = if is_folded {
+            format!("  {DIM}{C_YELLOW}▸ folded — press z to expand{RST}")
+        } else {
+            String::new()
+        };
+        let header_inner = format!("{BOLD}{C_CYAN}{title_str}{RST}  {stats}{cat_tag}{fold_tag}");
         let rule_len = width.saturating_sub(2);
         out.lines
             .push(format!("{C_BORDER}╭{}╮{RST}", "─".repeat(rule_len)));
@@ -958,6 +1087,11 @@ pub fn render_diff_doc(
         out.row_meta.push(DiffRowMeta::FileHeader {
             path: file.path.clone(),
         });
+
+        if is_folded {
+            out.folded_files += 1;
+            continue;
+        }
 
         if file.is_binary {
             out.lines

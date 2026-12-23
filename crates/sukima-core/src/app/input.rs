@@ -3,8 +3,8 @@
 use super::{AppState, Effect, GotoCandidate, Overlay};
 use crate::ansi::strip_ansi;
 use crate::diff::{
-    DiffRowMeta, PendingCommentTarget, ReviewVerdict, clamp_cursor_and_scroll,
-    normalize_diff_selection,
+    DiffFileCategory, DiffRowMeta, PendingCommentTarget, ReviewVerdict, clamp_cursor_and_scroll,
+    classify_diff_file, normalize_diff_selection,
 };
 use crate::input::{InputEvent, KeyEvent};
 use crate::model::{Tab, TabPayload, extract_linked_items, index_diff_files};
@@ -197,17 +197,55 @@ impl AppState {
                     self.status_msg.clear();
                     Vec::new()
                 }
+                KeyEvent::Char('z') if self.is_structured_diff_active() => {
+                    let cursor = self.diff_cursor;
+                    let path =
+                        self.ensure_rendered_diff()
+                            .row_meta
+                            .get(cursor)
+                            .and_then(|m| match m {
+                                DiffRowMeta::FileHeader { path }
+                                | DiffRowMeta::HunkHeader { path, .. }
+                                | DiffRowMeta::CodeLine { path, .. }
+                                | DiffRowMeta::ReviewThread { path, .. } => Some(path.clone()),
+                                _ => None,
+                            });
+                    if let Some(path) = path {
+                        let currently_folded = match self.diff_fold_overrides.get(&path).copied() {
+                            Some(v) => v,
+                            None => {
+                                self.hide_collapsed
+                                    && classify_diff_file(&path) == DiffFileCategory::Generated
+                            }
+                        };
+                        let next_folded = !currently_folded;
+                        self.diff_fold_overrides.insert(path.clone(), next_folded);
+                        self.diff_visual_anchor = None;
+                        self.invalidate_diff_cache();
+                        if let Some(&header_row) = self.ensure_rendered_diff().file_lines.get(&path)
+                        {
+                            self.move_diff_cursor_to(header_row);
+                        }
+                        self.status_msg = if next_folded {
+                            format!("Folded {path}")
+                        } else {
+                            format!("Expanded {path}")
+                        };
+                    }
+                    Vec::new()
+                }
                 KeyEvent::Char('t') => {
                     self.hide_collapsed = !self.hide_collapsed;
+                    self.diff_fold_overrides.clear();
                     self.invalidate_render_cache();
                     if !self.search_query.is_empty() {
                         self.recompute_search();
                     }
                     self.status_msg = if self.is_structured_diff_active() {
                         if self.hide_collapsed {
-                            "Resolved threads hidden".to_owned()
+                            "Resolved threads & generated files hidden".to_owned()
                         } else {
-                            "Resolved threads shown".to_owned()
+                            "Resolved threads & generated files shown".to_owned()
                         }
                     } else if self.hide_collapsed {
                         "Collapsed comments hidden".to_owned()

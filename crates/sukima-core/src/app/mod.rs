@@ -13,7 +13,7 @@ use crate::ansi::{
 use crate::config::Config;
 use crate::diff::{
     DiffRowMeta, PendingCommentTarget, PendingReview, RenderedDiff, ReviewVerdict,
-    clamp_cursor_and_scroll, render_diff_doc,
+    clamp_cursor_and_scroll, render_diff_doc_with_folds,
 };
 use crate::input::InputEvent;
 use crate::kitty::{
@@ -206,6 +206,7 @@ pub struct AppState {
     pub diff_cursor: usize,
     pub diff_visual_anchor: Option<usize>,
     pub pending_review: PendingReview,
+    pub(super) diff_fold_overrides: BTreeMap<String, bool>,
 
     history: Vec<HistoryFrame>,
     persisted_history: Vec<PersistedHistoryEntry>,
@@ -283,6 +284,7 @@ impl AppState {
             diff_cursor: 0,
             diff_visual_anchor: None,
             pending_review: PendingReview::default(),
+            diff_fold_overrides: BTreeMap::new(),
             history,
             persisted_history: persisted,
             images: BTreeMap::new(),
@@ -702,6 +704,7 @@ impl AppState {
         self.diff_cursor = 0;
         self.diff_visual_anchor = None;
         self.pending_review.clear();
+        self.diff_fold_overrides.clear();
         self.scroll_pos = [0, 0, 0];
         self.search_query.clear();
         self.search_matches.clear();
@@ -743,6 +746,7 @@ impl AppState {
         self.diff_cursor = 0;
         self.diff_visual_anchor = None;
         self.pending_review.clear();
+        self.diff_fold_overrides.clear();
         self.search_query.clear();
         self.search_matches.clear();
         self.search_match_pos = None;
@@ -874,13 +878,14 @@ impl AppState {
                     parsed_files,
                     threads,
                     ..
-                }) if !parsed_files.is_empty() => render_diff_doc(
+                }) if !parsed_files.is_empty() => render_diff_doc_with_folds(
                     parsed_files,
                     threads,
                     &self.pending_review,
                     cols,
                     self.hide_collapsed,
                     self.now_unix,
+                    &self.diff_fold_overrides,
                 ),
                 _ => RenderedDiff::default(),
             };
@@ -939,7 +944,7 @@ impl AppState {
                         RenderedDoc {
                             lines: rd.lines,
                             comment_lines: rd.comment_lines,
-                            hidden_count: rd.hidden_resolved,
+                            hidden_count: rd.hidden_resolved + rd.folded_files,
                             placements: Vec::new(),
                             referenced_images: Vec::new(),
                             mermaid_blocks: Vec::new(),

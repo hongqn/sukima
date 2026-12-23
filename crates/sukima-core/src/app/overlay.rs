@@ -5,7 +5,7 @@ use crate::ansi::{
     BOLD, C_BORDER, C_CYAN, C_GREEN, C_H3, C_MUTED, C_PURPLE, C_RED, C_YELLOW, DIM, RST, bg_rgb,
     fg_rgb, fit_ansi, pill, slice_plain_cols, strip_ansi, styled_width, wrap_ansi_line,
 };
-use crate::diff::{PendingCommentTarget, PendingReview, ReviewVerdict};
+use crate::diff::{PendingCommentTarget, PendingReview, ReviewVerdict, classify_diff_file};
 use crate::model::{DiffFile, LinkedItem};
 use crate::target::{Target, TargetKind};
 use std::collections::BTreeMap;
@@ -561,6 +561,11 @@ pub(super) fn compose_diff_files_modal(
             };
             let bar = diffstat_bar(f.added, f.removed, row_bg);
             let mut badges = String::new();
+            match classify_diff_file(&f.path).badge() {
+                Some("gen") => badges.push_str(&format!("  {DIM}{C_MUTED}[gen]{RST}{row_bg}")),
+                Some("test") => badges.push_str(&format!("  {DIM}{C_CYAN}[test]{RST}{row_bg}")),
+                _ => {}
+            }
             if let Some(&tc) = threads_by_file.get(&f.path)
                 && tc > 0
             {
@@ -845,6 +850,7 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
             &[
                 ("1 / 2 (d) / 3", "PR tabs: Overview / Diff / Checks"),
                 ("f", "Changed files overlay (PR Diff)"),
+                ("z", "Fold / unfold current file (PR Diff)"),
                 ("j/k / click", "Move diff line cursor"),
                 ("V", "Toggle multi-line range selection (Diff)"),
                 ("c / x", "Add/reply/edit inline draft / delete draft"),

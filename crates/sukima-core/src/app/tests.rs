@@ -1121,3 +1121,94 @@ fn pr_checks_arrival_updates_overview_card_and_tab_badge() {
     assert!(frame.contains("e2e"));
     assert!(frame.contains("3 Checks ✗1"));
 }
+
+#[test]
+fn diff_auto_folds_generated_files_and_supports_z_toggle_and_category_badges() {
+    let raw_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+ pub fn core() {}
++pub fn added() {}
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1,2 +1,3 @@
+ version = 4
++name = \"noisy-dep\"
+diff --git a/tests/e2e.rs b/tests/e2e.rs
+--- a/tests/e2e.rs
++++ b/tests/e2e.rs
+@@ -1,1 +1,2 @@
+ #[test]
++fn it_works() {}
+";
+    let parsed_files = crate::diff::parse_unified_diff(raw_diff);
+    let files: Vec<DiffFile> = parsed_files
+        .iter()
+        .map(|pf| DiffFile {
+            path: pf.path.clone(),
+            added: pf.added,
+            removed: pf.removed,
+            line: 0,
+        })
+        .collect();
+    let pr_target = Target::parse("https://github.com/acme/repo/pull/9", "");
+    let (mut app, _) = AppState::new(
+        pr_target,
+        Config::default(),
+        vec![],
+        120,
+        40,
+        CellMetrics::default(),
+        0,
+    );
+    let _ = app.handle(AppEvent::FetchCompleted {
+        epoch: app.epoch,
+        generation: app.tab_gen[Tab::Diff.index()],
+        tab: Tab::Diff,
+        result: Ok(TabPayload::Diff {
+            rendered: raw_diff.into(),
+            files,
+            parsed_files,
+            head_sha: "abc123".into(),
+            threads: Vec::new(),
+        }),
+    });
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+
+    // 1. Cargo.lock is auto-folded while src/lib.rs stays expanded.
+    let rd = app.ensure_rendered_diff().clone();
+    assert_eq!(rd.folded_files, 1);
+    let plain_folded: String = rd
+        .lines
+        .iter()
+        .map(|l| strip_ansi(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plain_folded.contains("pub fn added()"));
+    assert!(plain_folded.contains("Cargo.lock"));
+    assert!(plain_folded.contains("folded"));
+    assert!(!plain_folded.contains("noisy-dep"));
+
+    // 2. Moving cursor to Cargo.lock header and pressing `z` expands it.
+    let lock_row = *rd.file_lines.get("Cargo.lock").expect("Cargo.lock row");
+    app.move_diff_cursor_to(lock_row);
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('z'))));
+    let rd_exp = app.ensure_rendered_diff().clone();
+    assert_eq!(rd_exp.folded_files, 0);
+    let plain_exp: String = rd_exp
+        .lines
+        .iter()
+        .map(|l| strip_ansi(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plain_exp.contains("noisy-dep"));
+
+    // 3. `f` Changed Files modal displays [gen] and [test] category badges.
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('f'))));
+    let modal_frame = strip_ansi(&app.render_frame(|_| None));
+    assert!(modal_frame.contains("[gen]"));
+    assert!(modal_frame.contains("[test]"));
+}
