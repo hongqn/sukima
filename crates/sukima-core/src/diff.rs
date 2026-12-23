@@ -943,6 +943,61 @@ pub fn render_diff_doc(
     )
 }
 
+/// Format a diff selection (single line or multi-line visual range) as a concise,
+/// self-contained prompt snippet for sending to a companion coding agent.
+#[must_use]
+pub fn format_agent_prompt_for_selection(pr_title: &str, sel: &DiffSelection) -> String {
+    let range = match sel.start_line {
+        Some(s) if s != sel.line => format!("L{s}-L{}", sel.line),
+        _ => format!("L{}", sel.line),
+    };
+    let side_tag = if sel.side == DiffSide::Left {
+        " (old)"
+    } else {
+        ""
+    };
+    let mut out = format!("Regarding {pr_title} — `{}:{range}`{side_tag}:\n", sel.path);
+    if !sel.context_snippet.is_empty() {
+        out.push_str("```diff\n");
+        for line in &sel.context_snippet {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
+    out
+}
+
+/// Format all queued pending review drafts (and optional summary) as an actionable
+/// prompt for a companion coding agent.
+#[must_use]
+pub fn format_agent_prompt_for_review(pr_title: &str, review: &PendingReview) -> Option<String> {
+    if !review.has_unsaved_work() {
+        return None;
+    }
+    let mut out = format!("Please address these review notes on {pr_title}:\n");
+    let summary = review.summary.trim();
+    if !summary.is_empty() {
+        out.push_str("\nSummary:\n");
+        out.push_str(summary);
+        out.push('\n');
+    }
+    for (idx, c) in review.comments.iter().enumerate() {
+        out.push_str(&format!("\n{}. `{}`\n", idx + 1, c.location_label()));
+        if !c.context_snippet.is_empty() {
+            out.push_str("```diff\n");
+            for line in &c.context_snippet {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+        out.push_str(c.body.trim());
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// Render a structured diff with optional per-file fold overrides (`path -> folded`).
 ///
 /// Generated/lockfile diffs (`DiffFileCategory::Generated`) are auto-folded when

@@ -1212,3 +1212,66 @@ diff --git a/tests/e2e.rs b/tests/e2e.rs
     assert!(modal_frame.contains("[gen]"));
     assert!(modal_frame.contains("[test]"));
 }
+
+#[test]
+fn pressing_a_in_diff_or_review_modal_emits_send_to_agent_effect() {
+    let raw_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,2 +10,3 @@
+ fn old() {}
++fn new_buggy() {}
+";
+    let parsed_files = crate::diff::parse_unified_diff(raw_diff);
+    let files: Vec<DiffFile> = parsed_files
+        .iter()
+        .map(|pf| DiffFile {
+            path: pf.path.clone(),
+            added: pf.added,
+            removed: pf.removed,
+            line: 0,
+        })
+        .collect();
+    let pr_target = Target::parse("https://github.com/acme/repo/pull/15", "");
+    let (mut app, _) = AppState::new(
+        pr_target,
+        Config::default(),
+        vec![],
+        120,
+        40,
+        CellMetrics::default(),
+        0,
+    );
+    let _ = app.handle(AppEvent::FetchCompleted {
+        epoch: app.epoch,
+        generation: app.tab_gen[Tab::Diff.index()],
+        tab: Tab::Diff,
+        result: Ok(TabPayload::Diff {
+            rendered: raw_diff.into(),
+            files,
+            parsed_files,
+            head_sha: "deadbeef".into(),
+            threads: Vec::new(),
+        }),
+    });
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+
+    // Move cursor to the added code line and press `a`.
+    let code_row = app
+        .ensure_rendered_diff()
+        .row_meta
+        .iter()
+        .position(|m| matches!(m, DiffRowMeta::CodeLine { line: 11, .. }))
+        .expect("added code row");
+    app.move_diff_cursor_to(code_row);
+
+    let effs = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('a'))));
+    let prompt = effs.iter().find_map(|e| match e {
+        Effect::SendToAgent { prompt } => Some(prompt.clone()),
+        _ => None,
+    });
+    let prompt = prompt.expect("expected SendToAgent effect");
+    assert!(prompt.contains("src/lib.rs:L11"));
+    assert!(prompt.contains("new_buggy"));
+}

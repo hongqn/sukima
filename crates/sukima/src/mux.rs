@@ -8,7 +8,7 @@ use crate::rex_env::{in_rex_terminal, resolve_current_rex_session, rex_block, re
 use serde_json::Value;
 use std::process::{Command, Stdio};
 use sukima_core::config::{Config, MuxMode};
-use sukima_core::pane::{BlockInfo, WindowView, plan_open};
+use sukima_core::pane::{BlockInfo, WindowView, plan_open, select_companion_pane};
 
 /// Open `target` inside a reusable right-hand split pane in Rex or tmux.
 pub fn open_in_pane(
@@ -345,4 +345,71 @@ fn open_in_tmux(target: &str, config: &Config) -> Result<(), String> {
         return Err("tmux split-window failed".to_owned());
     }
     Ok(())
+}
+
+/// Send a formatted diff/review prompt directly into the sibling non-viewer Rex pane
+/// in the current window (`rex send -s <sid> -b <block>` via stdin, without pressing Enter).
+pub fn send_to_companion_pane(prompt: &str, config: &Config) -> Result<String, String> {
+    if !in_rex_terminal() {
+        return Err("Not running inside Rex".to_owned());
+    }
+    let rex = find_bin("rex").ok_or_else(|| "`rex` CLI not found".to_owned())?;
+    let (server_label, session_id) = resolve_current_rex_session(&rex)?;
+    let self_block = rex_block();
+
+    let insp = rex_cmd(&rex, &server_label)
+        .args([
+            "--timeout",
+            "5s",
+            "session",
+            "inspect",
+            &session_id,
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("rex session inspect failed: {e}"))?;
+    if !insp.status.success() {
+        return Err("rex session inspect failed".to_owned());
+    }
+    let view_json: Value = serde_json::from_slice(&insp.stdout)
+        .map_err(|e| format!("invalid rex inspect JSON: {e}"))?;
+    let win_view = parse_rex_target_window(&view_json, self_block.as_deref())?;
+    let target_block =
+        select_companion_pane(&win_view, &config.viewer_label, self_block.as_deref())
+            .ok_or_else(|| "No companion pane in window".to_owned())?;
+
+    let mut child = rex_cmd(&rex, &server_label)
+        .args([
+            "--timeout",
+            "5s",
+            "send",
+            "-s",
+            &session_id,
+            "-b",
+            &target_block,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("rex send failed: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(prompt.as_bytes())
+            .map_err(|e| format!("rex send stdin write failed: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("rex send wait failed: {e}"))?;
+    if out.status.success() {
+        Ok("Sent to companion Agent pane".to_owned())
+    } else {
+        Err(format!(
+            "rex send failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
 }

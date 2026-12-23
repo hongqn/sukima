@@ -117,6 +117,36 @@ pub fn plan_open(
     }
 }
 
+/// Choose the best sibling non-viewer pane in the same window to receive prompts
+/// from `sukima` (e.g. a Coding Agent terminal running beside the viewer).
+///
+/// Never selects `self_block` or any block labeled with `viewer_label`.
+#[must_use]
+pub fn select_companion_pane(
+    view: &WindowView,
+    viewer_label: &str,
+    self_block: Option<&str>,
+) -> Option<String> {
+    let is_candidate = |b: &BlockInfo| {
+        !b.block_id.is_empty()
+            && b.label != viewer_label
+            && self_block.is_none_or(|sb| b.block_id != sb)
+    };
+    // Prefer the window's focused non-viewer block if any, otherwise the first sibling block.
+    if let Some(fid) = view.focused_block_id.as_deref()
+        && let Some(b) = view
+            .blocks
+            .iter()
+            .find(|b| b.block_id == fid && is_candidate(b))
+    {
+        return Some(b.block_id.clone());
+    }
+    view.blocks
+        .iter()
+        .find(|b| is_candidate(b))
+        .map(|b| b.block_id.clone())
+}
+
 /// Decide from `rex client ls --json` output whether the connected Rex GUI app
 /// serving this host (or `session_id`, when known) is on a remote machine.
 ///
@@ -356,5 +386,27 @@ mod tests {
 
         assert!(!is_remote_rex_client_json("not json", None));
         assert!(!is_remote_rex_client_json(r#"{"clients":[]}"#, None));
+    }
+
+    #[test]
+    fn select_companion_pane_picks_non_viewer_sibling() {
+        let view = WindowView {
+            focused_block_id: Some("v1".into()),
+            blocks: vec![blk("agent-1", "shell"), blk("v1", "sukima")],
+        };
+        assert_eq!(
+            select_companion_pane(&view, "sukima", Some("v1")).as_deref(),
+            Some("agent-1")
+        );
+
+        // When only viewer panes exist, returns None.
+        let only_viewer = WindowView {
+            focused_block_id: Some("v1".into()),
+            blocks: vec![blk("v1", "sukima")],
+        };
+        assert_eq!(
+            select_companion_pane(&only_viewer, "sukima", Some("v1")),
+            None
+        );
     }
 }

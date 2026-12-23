@@ -108,6 +108,10 @@ pub enum AppEvent {
     BrowserOpened {
         message: String,
     },
+    /// Completed sending a diff/review prompt to a companion Agent pane (or clipboard fallback).
+    AgentSent {
+        message: String,
+    },
     /// Periodic background tick requesting a silent stale-while-revalidate refresh.
     PollTick,
 }
@@ -132,6 +136,9 @@ pub enum Effect {
         source: String,
     },
     CopyClipboard(String),
+    SendToAgent {
+        prompt: String,
+    },
     OpenBrowser(String),
     LaunchEditor(Target),
     LaunchReviewCommentEditor {
@@ -433,6 +440,10 @@ impl AppState {
                 }
             }
             AppEvent::BrowserOpened { message } => {
+                self.status_msg = message;
+                Vec::new()
+            }
+            AppEvent::AgentSent { message } => {
                 self.status_msg = message;
                 Vec::new()
             }

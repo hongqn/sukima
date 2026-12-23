@@ -186,6 +186,7 @@ pub(super) fn render_footer_bar(
                 ("1/2/3", "Verdict"),
                 ("e", "Edit"),
                 ("d", "Del"),
+                ("a", "Agent"),
                 ("S", "Submit"),
                 ("Esc", "Close"),
             ]),
@@ -195,16 +196,21 @@ pub(super) fn render_footer_bar(
             format!(
                 "{bar_bg} {}  {}",
                 pill("VISUAL", Some("#ebcb8b"), (235, 203, 139)),
-                keycaps(&[("j/k", "Extend"), ("c", "Comment range"), ("Esc", "Cancel")])
+                keycaps(&[
+                    ("j/k", "Extend"),
+                    ("c", "Comment"),
+                    ("a", "Agent"),
+                    ("Esc", "Cancel"),
+                ])
             )
         } else {
             keycaps(&[
-                ("c", "Inline/Reply"),
+                ("c", "Inline"),
                 ("V", "Range"),
-                ("x", "Del"),
+                ("a", "Agent"),
+                ("z", "Fold"),
                 ("R", "Review"),
                 ("f", "Files"),
-                ("O", "Jump"),
                 ("o", "Web"),
                 ("?", "Help"),
             ])

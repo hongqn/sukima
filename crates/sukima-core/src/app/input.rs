@@ -4,7 +4,8 @@ use super::{AppState, Effect, GotoCandidate, Overlay};
 use crate::ansi::strip_ansi;
 use crate::diff::{
     DiffFileCategory, DiffRowMeta, PendingCommentTarget, ReviewVerdict, clamp_cursor_and_scroll,
-    classify_diff_file, normalize_diff_selection,
+    classify_diff_file, format_agent_prompt_for_review, format_agent_prompt_for_selection,
+    normalize_diff_selection,
 };
 use crate::input::{InputEvent, KeyEvent};
 use crate::model::{Tab, TabPayload, extract_linked_items, index_diff_files};
@@ -196,6 +197,9 @@ impl AppState {
                     self.overlay = Some(Overlay::Review { idx: 0 });
                     self.status_msg.clear();
                     Vec::new()
+                }
+                KeyEvent::Char('a') if self.is_structured_diff_active() => {
+                    self.send_diff_to_agent()
                 }
                 KeyEvent::Char('z') if self.is_structured_diff_active() => {
                     let cursor = self.diff_cursor;
@@ -894,6 +898,18 @@ impl AppState {
                 self.status_msg = "Discarded all pending drafts".to_owned();
                 Vec::new()
             }
+            InputEvent::Key(KeyEvent::Char('a')) => {
+                if let Some(prompt) =
+                    format_agent_prompt_for_review(&self.target.title, &self.pending_review)
+                {
+                    self.overlay = None;
+                    self.status_msg = "Sending review notes to agent…".to_owned();
+                    vec![Effect::SendToAgent { prompt }]
+                } else {
+                    self.status_msg = "Nothing to send (add a summary or comment first)".to_owned();
+                    Vec::new()
+                }
+            }
             InputEvent::Key(KeyEvent::Char('S')) => self.submit_review_effects(),
             InputEvent::Key(KeyEvent::Enter) => {
                 if cur_idx == 0 {
@@ -1065,6 +1081,52 @@ impl AppState {
                 initial_body: String::new(),
                 context_snippet: sel.context_snippet,
             }],
+            Err(msg) => {
+                self.status_msg = msg;
+                Vec::new()
+            }
+        }
+    }
+
+    fn send_diff_to_agent(&mut self) -> Vec<Effect> {
+        let cursor = self.diff_cursor;
+        let anchor = self.diff_visual_anchor;
+        let row_meta = self.ensure_rendered_diff().row_meta.clone();
+
+        if anchor.is_none()
+            && let Some(DiffRowMeta::PendingDraft { draft_id }) = row_meta.get(cursor)
+            && let Some(draft) = self
+                .pending_review
+                .comments
+                .iter()
+                .find(|c| c.id == *draft_id)
+        {
+            let mut prompt = format!(
+                "Please address this review note on {} — `{}`:\n",
+                self.target.title,
+                draft.location_label()
+            );
+            if !draft.context_snippet.is_empty() {
+                prompt.push_str("```diff\n");
+                for line in &draft.context_snippet {
+                    prompt.push_str(line);
+                    prompt.push('\n');
+                }
+                prompt.push_str("```\n");
+            }
+            prompt.push_str(draft.body.trim());
+            prompt.push('\n');
+            self.status_msg = "Sending draft to agent…".to_owned();
+            return vec![Effect::SendToAgent { prompt }];
+        }
+
+        match normalize_diff_selection(&row_meta, anchor, cursor) {
+            Ok(sel) => {
+                self.diff_visual_anchor = None;
+                let prompt = format_agent_prompt_for_selection(&self.target.title, &sel);
+                self.status_msg = "Sending selection to agent…".to_owned();
+                vec![Effect::SendToAgent { prompt }]
+            }
             Err(msg) => {
                 self.status_msg = msg;
                 Vec::new()

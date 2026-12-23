@@ -456,6 +456,24 @@ fn dispatch_effects(
                     .write_all(seq.as_bytes())
                     .and_then(|()| stdout.flush());
             }
+            Effect::SendToAgent { prompt } => {
+                // Always also place the prompt in clipboard (OSC 52) if no companion Rex
+                // pane is available, or send straight into the sibling Rex pane.
+                match crate::mux::send_to_companion_pane(&prompt, &app.config) {
+                    Ok(message) => {
+                        let _ = tx.send(RuntimeMsg::App(AppEvent::AgentSent { message }));
+                    }
+                    Err(_) => {
+                        let seq = osc52_copy_seq(&prompt);
+                        let _ = stdout
+                            .write_all(seq.as_bytes())
+                            .and_then(|()| stdout.flush());
+                        let _ = tx.send(RuntimeMsg::App(AppEvent::AgentSent {
+                            message: "Copied agent prompt to clipboard".to_owned(),
+                        }));
+                    }
+                }
+            }
             Effect::OpenBrowser(url) => {
                 let tx_clone = tx.clone();
                 let cfg = app.config.clone();

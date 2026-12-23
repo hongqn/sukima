@@ -854,6 +854,7 @@ fn build_help_content(inner_w: usize, modal_bg: &str, desc_fg: &str) -> Vec<Stri
                 ("j/k / click", "Move diff line cursor"),
                 ("V", "Toggle multi-line range selection (Diff)"),
                 ("c / x", "Add/reply/edit inline draft / delete draft"),
+                ("a", "Send diff selection / review notes to Agent pane"),
                 ("C", "Post top-level PR comment (from Diff)"),
                 ("R", "Open Review modal (Approve/ReqChg/Submit)"),
                 ("] / [ / t", "Jump review threads / toggle resolved"),
