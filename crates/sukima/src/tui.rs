@@ -70,8 +70,9 @@ pub fn run_dump_frame(
     );
 
     // Execute Overview and (for PRs) Checks fetches synchronously so the dumped frame
-    // includes the full card and Checks summary pill.
-    for eff in init_effects {
+    // includes the full card and Checks summary pill (including after Issue -> PR upgrades).
+    let mut queue: std::collections::VecDeque<Effect> = init_effects.into();
+    while let Some(eff) = queue.pop_front() {
         if let Effect::FetchTab {
             epoch,
             generation,
@@ -81,14 +82,15 @@ pub fn run_dump_frame(
             rows,
         } = eff
             && matches!(tab, Tab::Overview | Tab::Checks)
+            && generation == app.tab_gen[tab.index()]
         {
             let result = fetch_tab(&target, tab, cols, rows, &config);
-            let _ = app.handle(AppEvent::FetchCompleted {
+            queue.extend(app.handle(AppEvent::FetchCompleted {
                 epoch,
                 generation,
                 tab,
                 result,
-            });
+            }));
         }
     }
 

@@ -59,7 +59,8 @@ cargo xtask install
 # View a GitHub PR, GitHub Issue, GitHub Markdown blob, Linear Issue, or local `.md` file
 sukima https://github.com/owner/repo/pull/42
 sukima PR#42                                  # infers owner/repo from current git repo
-sukima issue#12                               # also supports #42, pr/42, !42, owner/repo!42
+sukima 42                                     # 42, #42, and owner/repo#42 auto-resolve to PR or Issue
+sukima issue#12                               # also supports pr/42, !42, owner/repo!42
 sukima https://linear.app/acme/issue/DEV-123
 sukima DEV-123
 sukima README.md                              # local .md with 2s live-reload & `e` to edit

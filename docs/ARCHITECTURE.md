@@ -35,8 +35,9 @@ network, environment, clock, stdout, or threads.
    anchor.
 3. **No stale async overwrite & liveness**: concurrent background fetches (tab prefetches, refreshes,
    image downloads) carry `(TargetEpoch, RequestGen)`. Responses from superseded targets or
-   generations are rejected, and any in-flight load that finishes clears the loading indicator.
-   Model: `spec/ViewerState.tla`.
+   generations are rejected, any in-flight load that finishes clears the loading indicator, and
+   GitHub PR ↔ Issue reclassification cancels or starts secondary tabs atomically without leaving
+   orphan loading or stale secondary state. Model: `spec/ViewerState.tla`.
 4. **Total, cycle-safe comment threading**: `render::order_threaded_comments` visits every comment
    at most once and exactly once, even when parent references form cycles, with strictly bounded
    indentation depth.

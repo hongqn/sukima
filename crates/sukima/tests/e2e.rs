@@ -836,3 +836,220 @@ assert b"Keyboard Shortcuts" in out, f"missing help overlay on `?`, out={out[:40
         .collect();
     assert_eq!(cached_pngs.len(), 1);
 }
+
+#[test]
+fn cli_auto_resolves_ambiguous_github_issue_and_pr_shorthands() {
+    let tmp = TempDir::new("auto-resolve-gh");
+    let bin_dir = tmp.path().join("bin");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let clear_git_env = |cmd: &mut Command| {
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR");
+    };
+    let mut init_cmd = Command::new("git");
+    init_cmd.args(["init", "-q"]).current_dir(&repo_dir);
+    clear_git_env(&mut init_cmd);
+    assert!(init_cmd.status().unwrap().success());
+
+    let mut remote_cmd = Command::new("git");
+    remote_cmd
+        .args(["remote", "add", "origin", "git@github.com:acme/api.git"])
+        .current_dir(&repo_dir);
+    clear_git_env(&mut remote_cmd);
+    assert!(remote_cmd.status().unwrap().success());
+
+    let gh_log = tmp.path().join("gh.log");
+    write_exec(
+        &bin_dir,
+        "gh",
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{}"
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/acme/api/pull/6" ]; then
+  echo "GraphQL: Could not resolve to a PullRequest with the number of 6. (repository.pullRequest)" >&2
+  exit 1
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/acme/api/pull/6" ]; then
+  cat <<'EOF'
+{{
+  "number": 6,
+  "title": "Resolved issue via bare number",
+  "state": "OPEN",
+  "url": "https://github.com/acme/api/issues/6",
+  "author": {{ "login": "alice" }},
+  "labels": [],
+  "body": "Issue details",
+  "createdAt": "2026-06-15T00:00:00Z",
+  "comments": []
+}}
+EOF
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/acme/api/issues/7" ]; then
+  cat <<'EOF'
+{{
+  "number": 7,
+  "title": "Upgraded PR via owner/repo#7",
+  "state": "OPEN",
+  "url": "https://github.com/acme/api/pull/7",
+  "author": {{ "login": "bob" }},
+  "labels": [],
+  "body": "PR details",
+  "createdAt": "2026-06-15T00:00:00Z",
+  "comments": []
+}}
+EOF
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/acme/api/pull/7" ]; then
+  cat <<'EOF'
+{{
+  "number": 7,
+  "title": "Upgraded PR via owner/repo#7",
+  "state": "OPEN",
+  "isDraft": false,
+  "url": "https://github.com/acme/api/pull/7",
+  "author": {{ "login": "bob" }},
+  "baseRefName": "main",
+  "headRefName": "feat/auto",
+  "additions": 12,
+  "deletions": 3,
+  "changedFiles": 1,
+  "labels": [],
+  "reviewDecision": "",
+  "body": "PR details",
+  "createdAt": "2026-06-15T00:00:00Z",
+  "comments": [],
+  "reviews": []
+}}
+EOF
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "checks" ] && [ "$3" = "https://github.com/acme/api/pull/7" ]; then
+  printf '✓  Verify  8s  https://github.com/acme/api/actions/runs/1\n'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/acme/api/pull/999" ]; then
+  echo "GraphQL: Could not resolve to a PullRequest with the number of 999. (repository.pullRequest)" >&2
+  exit 1
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/acme/api/pull/999" ]; then
+  echo "GraphQL: Could not resolve to an issue or pull request with the number of 999. (repository.issue)" >&2
+  exit 1
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+            gh_log.display()
+        ),
+    );
+
+    let path_env = format!("{}:/usr/bin:/bin:/opt/homebrew/bin", bin_dir.display());
+
+    // 1. Bare `sukima 6` in static mode falls back from PR to Issue #6.
+    let mut static_issue = Command::new(sukima_bin());
+    static_issue
+        .arg("6")
+        .current_dir(&repo_dir)
+        .env("PATH", &path_env)
+        .stdin(Stdio::null());
+    clear_git_env(&mut static_issue);
+    let out = static_issue.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = sukima_core::ansi::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert!(stdout.contains("Issue #6"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Resolved issue via bare number"),
+        "stdout:\n{stdout}"
+    );
+
+    // 2. `--dump-frame 6` reconciles TUI chrome to Issue (no PR tabs, no `gh pr checks` call).
+    fs::write(&gh_log, "").unwrap();
+    let mut dump_issue = Command::new(sukima_bin());
+    dump_issue
+        .args(["--dump-frame", "--cols", "120", "--rows", "30", "6"])
+        .current_dir(&repo_dir)
+        .env("PATH", &path_env)
+        .stdin(Stdio::null());
+    clear_git_env(&mut dump_issue);
+    let out = dump_issue.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plain = sukima_core::ansi::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert!(plain.contains("Issue #6"), "plain:\n{plain}");
+    assert!(!plain.contains("2 Diff"), "plain:\n{plain}");
+    let log = fs::read_to_string(&gh_log).unwrap();
+    assert!(!log.contains("pr checks"), "gh.log:\n{log}");
+
+    // 3. Static `sukima acme/api#7` and `--dump-frame acme/api#7` upgrade from Issue shorthand to full PR.
+    let mut static_pr = Command::new(sukima_bin());
+    static_pr
+        .arg("acme/api#7")
+        .current_dir(&repo_dir)
+        .env("PATH", &path_env)
+        .stdin(Stdio::null());
+    clear_git_env(&mut static_pr);
+    let out = static_pr.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = sukima_core::ansi::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert!(stdout.contains("PR #7"), "stdout:\n{stdout}");
+    assert!(stdout.contains("feat/auto"), "stdout:\n{stdout}");
+
+    let mut dump_pr = Command::new(sukima_bin());
+    dump_pr
+        .args([
+            "--dump-frame",
+            "--cols",
+            "120",
+            "--rows",
+            "30",
+            "acme/api#7",
+        ])
+        .current_dir(&repo_dir)
+        .env("PATH", &path_env)
+        .stdin(Stdio::null());
+    clear_git_env(&mut dump_pr);
+    let out = dump_pr.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plain = sukima_core::ansi::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert!(plain.contains("PR #7"), "plain:\n{plain}");
+    assert!(plain.contains("feat/auto"), "plain:\n{plain}");
+    assert!(plain.contains("2 Diff"), "plain:\n{plain}");
+    assert!(plain.contains("1/1 checks passed"), "plain:\n{plain}");
+
+    // 4. Non-existent number surfaces the fallback `gh issue view` error cleanly.
+    let mut missing = Command::new(sukima_bin());
+    missing
+        .arg("999")
+        .current_dir(&repo_dir)
+        .env("PATH", &path_env)
+        .stdin(Stdio::null());
+    clear_git_env(&mut missing);
+    let out = missing.output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Could not resolve to an issue or pull request"),
+        "stderr:\n{stderr}"
+    );
+}
