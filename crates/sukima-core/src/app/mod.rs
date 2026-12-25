@@ -641,6 +641,17 @@ impl AppState {
         }
 
         let mut effects = Vec::new();
+        // Reconcile speculative GitHub PR/Issue kind when GitHub's response resolves the
+        // shared number to the opposite kind (e.g. `sukima 6` -> Issue, `owner/repo#7` -> PR).
+        if let TabPayload::GitHub(gh) = &payload
+            && gh.kind != self.target.kind
+        {
+            let next = Target::parse(&gh.url, &self.target.linear_workspace);
+            if next.kind == gh.kind {
+                effects.extend(self.reconcile_github_target(next));
+            }
+        }
+
         // When a PR's Overview code or state changes during a live refresh,
         // also silently revalidate Diff and Checks so switching tabs stays fresh.
         if had_cache
@@ -677,6 +688,51 @@ impl AppState {
         if tab == self.active_tab && !self.search_query.is_empty() {
             self.recompute_search();
         }
+        effects
+    }
+
+    fn reconcile_github_target(&mut self, next: Target) -> Vec<Effect> {
+        let old_canon = self.target.canonical_id();
+        let resolved_kind = next.kind;
+        self.target = next;
+
+        let new_canon = self.target.canonical_id();
+        while self
+            .history
+            .last()
+            .is_some_and(|f| f.target.canonical_id() == new_canon)
+        {
+            self.history.pop();
+        }
+        if self
+            .persisted_history
+            .last()
+            .is_some_and(|e| e.canonical == old_canon)
+        {
+            self.persisted_history.pop();
+        }
+
+        let mut effects = Vec::new();
+        if resolved_kind == TargetKind::GitHubIssue {
+            for secondary in [Tab::Diff, Tab::Checks] {
+                let sidx = secondary.index();
+                self.tab_gen[sidx] = self.tab_gen[sidx].saturating_add(1);
+                self.loading[sidx] = false;
+                self.cache[sidx] = None;
+            }
+            self.active_tab = Tab::Overview;
+            if matches!(
+                self.overlay,
+                Some(Overlay::Review { .. } | Overlay::DiffFiles { .. })
+            ) {
+                self.overlay = None;
+            }
+            self.status_msg.clear();
+        } else {
+            effects.extend(self.refresh_tab(Tab::Diff));
+            effects.extend(self.refresh_tab(Tab::Checks));
+        }
+        effects.push(self.record_history_effect());
         effects
     }
 

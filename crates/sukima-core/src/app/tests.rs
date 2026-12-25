@@ -1275,3 +1275,306 @@ diff --git a/src/lib.rs b/src/lib.rs
     assert!(prompt.contains("src/lib.rs:L11"));
     assert!(prompt.contains("new_buggy"));
 }
+
+#[test]
+fn reconciles_pr_target_to_issue_and_cancels_secondary_tabs() {
+    let pr_target = Target::parse("https://github.com/acme/repo/pull/6", "");
+    let (mut app, init_effs) = AppState::new(
+        pr_target,
+        Config::default(),
+        vec![],
+        120,
+        30,
+        CellMetrics::default(),
+        0,
+    );
+    assert!(init_effs.iter().any(|e| matches!(
+        e,
+        Effect::FetchTab {
+            tab: Tab::Diff,
+            generation: 1,
+            ..
+        }
+    )));
+
+    // Speculative Diff fails before Overview finishes, and user switches to Diff / opens Review.
+    let _ = app.handle(AppEvent::FetchCompleted {
+        epoch: 1,
+        generation: 1,
+        tab: Tab::Diff,
+        result: Err("gh pr diff failed".into()),
+    });
+    assert_eq!(app.status_msg, "Load error");
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('R'))));
+    assert_eq!(app.active_tab, Tab::Diff);
+    assert!(matches!(app.overlay, Some(Overlay::Review { .. })));
+
+    // Overview resolves #6 as an Issue rather than a PR.
+    let issue_item = crate::model::GitHubItem {
+        kind: TargetKind::GitHubIssue,
+        number: 6,
+        title: "Real issue title".into(),
+        url: "https://github.com/acme/repo/issues/6".into(),
+        state: "OPEN".into(),
+        is_draft: false,
+        author: "alice".into(),
+        created_at: "2026-06-15T00:00:00Z".into(),
+        review_decision: String::new(),
+        base_ref: String::new(),
+        head_ref: String::new(),
+        additions: 0,
+        deletions: 0,
+        changed_files: 0,
+        labels: Vec::new(),
+        body: "Issue body".into(),
+        timeline: Vec::new(),
+    };
+    let effs = app.handle(AppEvent::FetchCompleted {
+        epoch: 1,
+        generation: 1,
+        tab: Tab::Overview,
+        result: Ok(TabPayload::GitHub(Box::new(issue_item))),
+    });
+
+    assert_eq!(app.target.kind, TargetKind::GitHubIssue);
+    assert_eq!(app.target.url, "https://github.com/acme/repo/issues/6");
+    assert_eq!(app.target.title, "Issue #6 · acme/repo");
+    assert_eq!(app.active_tab, Tab::Overview);
+    assert!(app.overlay.is_none());
+    assert!(app.status_msg.is_empty());
+    assert!(app.cache[Tab::Diff.index()].is_none());
+    assert!(app.cache[Tab::Checks.index()].is_none());
+    assert_eq!(app.loading, [false, false, false]);
+
+    // Persisted history replaces the speculative pull/6 entry with issues/6.
+    let history = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistHistory(h) => Some(h),
+            _ => None,
+        })
+        .expect("expected updated PersistHistory effect");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].canonical, "ghi:acme/repo#6");
+    assert_eq!(history[0].raw, "https://github.com/acme/repo/issues/6");
+    assert_eq!(history[0].tab, Tab::Overview);
+
+    // Late secondary completions from generation 1 are ignored for both Diff and Checks.
+    for secondary in [Tab::Diff, Tab::Checks] {
+        assert!(app.tab_gen[secondary.index()] > 1);
+        let _ = app.handle(AppEvent::FetchCompleted {
+            epoch: 1,
+            generation: 1,
+            tab: secondary,
+            result: Ok(TabPayload::Text("stale secondary payload".into())),
+        });
+        assert!(app.cache[secondary.index()].is_none());
+    }
+
+    // Pressing `2` no longer switches to PR Diff, and frame omits PR-only tabs.
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('2'))));
+    assert_eq!(app.active_tab, Tab::Overview);
+    let plain = strip_ansi(&app.render_frame(|_| None));
+    assert!(plain.contains("Issue #6"));
+    assert!(!plain.contains("2 Diff"));
+}
+
+#[test]
+fn reconciles_issue_target_to_pr_and_prefetches_diff_and_checks() {
+    let issue_target = Target::parse("https://github.com/acme/repo/issues/7", "");
+    let (mut app, init_effs) = AppState::new(
+        issue_target,
+        Config::default(),
+        vec![],
+        120,
+        30,
+        CellMetrics::default(),
+        0,
+    );
+    assert!(!init_effs.iter().any(|e| matches!(
+        e,
+        Effect::FetchTab {
+            tab: Tab::Diff | Tab::Checks,
+            ..
+        }
+    )));
+
+    // Overview resolves #7 as a PR rather than an Issue.
+    let pr_item = crate::model::GitHubItem {
+        kind: TargetKind::GitHubPr,
+        number: 7,
+        title: "Real PR title".into(),
+        url: "https://github.com/acme/repo/pull/7".into(),
+        state: "OPEN".into(),
+        is_draft: false,
+        author: "bob".into(),
+        created_at: "2026-06-15T00:00:00Z".into(),
+        review_decision: String::new(),
+        base_ref: "main".into(),
+        head_ref: "feat/fix".into(),
+        additions: 12,
+        deletions: 3,
+        changed_files: 1,
+        labels: Vec::new(),
+        body: "PR body".into(),
+        timeline: Vec::new(),
+    };
+    let effs = app.handle(AppEvent::FetchCompleted {
+        epoch: 1,
+        generation: 1,
+        tab: Tab::Overview,
+        result: Ok(TabPayload::GitHub(Box::new(pr_item))),
+    });
+
+    assert_eq!(app.target.kind, TargetKind::GitHubPr);
+    assert_eq!(app.target.url, "https://github.com/acme/repo/pull/7");
+    assert_eq!(app.target.title, "PR #7 · acme/repo");
+    assert!(app.loading[Tab::Diff.index()]);
+    assert!(app.loading[Tab::Checks.index()]);
+
+    // Secondary PR tabs are fetched against the reconciled PR URL.
+    for tab in [Tab::Diff, Tab::Checks] {
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                Effect::FetchTab {
+                    epoch: 1,
+                    tab: t,
+                    target,
+                    ..
+                } if *t == tab
+                    && target.kind == TargetKind::GitHubPr
+                    && target.url == "https://github.com/acme/repo/pull/7"
+            )),
+            "expected FetchTab for {tab:?}, got: {effs:?}"
+        );
+    }
+
+    // Persisted history replaces the speculative issues/7 entry with pull/7.
+    let history = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistHistory(h) => Some(h),
+            _ => None,
+        })
+        .expect("expected updated PersistHistory effect");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].canonical, "pr:acme/repo#7");
+    assert_eq!(history[0].raw, "https://github.com/acme/repo/pull/7");
+}
+
+#[test]
+fn reconciliation_deduplicates_prior_history_preserves_help_and_uses_canonical_url() {
+    // Reopening `sukima 6` when `issues/6` is already at the top of prior history:
+    // speculative `pull/6` did not match `ghi:acme/repo#6` in `AppState::new`, so
+    // reconciliation must drop the duplicate in-memory history frame while keeping Help open.
+    let prior = vec![
+        PersistedHistoryEntry {
+            raw: "https://github.com/acme/repo/pull/1".into(),
+            canonical: "pr:acme/repo#1".into(),
+            ws: String::new(),
+            tab: Tab::Overview,
+        },
+        PersistedHistoryEntry {
+            raw: "https://github.com/acme/repo/issues/6".into(),
+            canonical: "ghi:acme/repo#6".into(),
+            ws: String::new(),
+            tab: Tab::Overview,
+        },
+    ];
+    let speculative = Target::parse("https://github.com/acme/repo/pull/6", "");
+    let (mut app, _) = AppState::new(
+        speculative,
+        Config::default(),
+        prior,
+        120,
+        30,
+        CellMetrics::default(),
+        0,
+    );
+    assert_eq!(app.history_len(), 2);
+
+    // Open Help overlay (`?`) while Overview is still loading.
+    let _ = app.handle(AppEvent::Input(InputEvent::Key(KeyEvent::Char('?'))));
+    assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
+
+    // Overview resolves #6 as an Issue (and even handles canonical URLs from transferred/renamed repos).
+    let issue_item = crate::model::GitHubItem {
+        kind: TargetKind::GitHubIssue,
+        number: 6,
+        title: "Existing issue".into(),
+        url: "https://github.com/acme/repo/issues/6".into(),
+        state: "OPEN".into(),
+        is_draft: false,
+        author: "alice".into(),
+        created_at: "2026-06-15T00:00:00Z".into(),
+        review_decision: String::new(),
+        base_ref: String::new(),
+        head_ref: String::new(),
+        additions: 0,
+        deletions: 0,
+        changed_files: 0,
+        labels: Vec::new(),
+        body: "Body".into(),
+        timeline: Vec::new(),
+    };
+    let effs = app.handle(AppEvent::FetchCompleted {
+        epoch: 1,
+        generation: 1,
+        tab: Tab::Overview,
+        result: Ok(TabPayload::GitHub(Box::new(issue_item))),
+    });
+
+    // Duplicate `ghi:acme/repo#6` frame was popped, leaving only `pr:acme/repo#1`.
+    assert_eq!(app.history_len(), 1);
+    assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
+    let history = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistHistory(h) => Some(h),
+            _ => None,
+        })
+        .expect("expected PersistHistory effect");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].canonical, "pr:acme/repo#1");
+    assert_eq!(history[1].canonical, "ghi:acme/repo#6");
+
+    // Empty/unparseable URL from payload does not clobber target.
+    let speculative2 = Target::parse("https://github.com/acme/repo/pull/8", "");
+    let (mut app2, _) = AppState::new(
+        speculative2,
+        Config::default(),
+        vec![],
+        120,
+        30,
+        CellMetrics::default(),
+        0,
+    );
+    let empty_url_issue = crate::model::GitHubItem {
+        kind: TargetKind::GitHubIssue,
+        number: 8,
+        title: "Missing URL".into(),
+        url: String::new(),
+        state: "OPEN".into(),
+        is_draft: false,
+        author: "alice".into(),
+        created_at: "2026-06-15T00:00:00Z".into(),
+        review_decision: String::new(),
+        base_ref: String::new(),
+        head_ref: String::new(),
+        additions: 0,
+        deletions: 0,
+        changed_files: 0,
+        labels: Vec::new(),
+        body: String::new(),
+        timeline: Vec::new(),
+    };
+    let _ = app2.handle(AppEvent::FetchCompleted {
+        epoch: 1,
+        generation: 1,
+        tab: Tab::Overview,
+        result: Ok(TabPayload::GitHub(Box::new(empty_url_issue))),
+    });
+    assert_eq!(app2.target.kind, TargetKind::GitHubPr);
+}

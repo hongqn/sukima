@@ -16,13 +16,14 @@ use sukima_core::diff::{
 };
 use sukima_core::kitty::ImageDims;
 use sukima_core::model::{
-    GH_ISSUE_FIELDS, GH_PR_FIELDS, MarkdownDoc, Tab, TabPayload, linear_comment_graphql_body,
-    linear_issue_graphql_body, parse_diff_files, parse_github_json, parse_linear_cli_json,
-    parse_linear_graphql_json,
+    GH_ISSUE_FIELDS, GH_PR_FIELDS, GitHubItem, MarkdownDoc, Tab, TabPayload,
+    linear_comment_graphql_body, linear_issue_graphql_body, parse_diff_files, parse_github_json,
+    parse_linear_cli_json, parse_linear_graphql_json,
 };
 use sukima_core::secret::AuthToken;
 use sukima_core::target::{
-    Target, TargetKind, parse_github_remote_url, should_attach_linear_token,
+    Target, TargetKind, is_github_pr_not_found_error, parse_github_remote_url,
+    should_attach_linear_token,
 };
 
 const LINEAR_GRAPHQL_ENDPOINT: &str = "https://api.linear.app/graphql";
@@ -237,25 +238,52 @@ pub fn expand_tilde(path: &str) -> String {
     path.to_owned()
 }
 
+fn fetch_github_pr_overview(gh: &str, url: &str) -> Result<GitHubItem, String> {
+    let out = Command::new(gh)
+        .args(["pr", "view", url, "--json", GH_PR_FIELDS])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("gh pr view failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh pr view failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    parse_github_json(&String::from_utf8_lossy(&out.stdout), TargetKind::GitHubPr)
+}
+
+fn fetch_github_issue_overview(gh: &str, url: &str) -> Result<GitHubItem, String> {
+    let out = Command::new(gh)
+        .args(["issue", "view", url, "--json", GH_ISSUE_FIELDS])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("gh issue view failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh issue view failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    parse_github_json(
+        &String::from_utf8_lossy(&out.stdout),
+        TargetKind::GitHubIssue,
+    )
+}
+
 fn fetch_github_pr(target: &Target, tab: Tab, cols: u16) -> Result<TabPayload, String> {
     let gh = find_bin("gh").ok_or_else(|| "Error: `gh` CLI not found in PATH.".to_owned())?;
     match tab {
-        Tab::Overview => {
-            let out = Command::new(&gh)
-                .args(["pr", "view", &target.url, "--json", GH_PR_FIELDS])
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("gh pr view failed: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "gh pr view failed:\n{}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
+        Tab::Overview => match fetch_github_pr_overview(&gh, &target.url) {
+            Ok(item) => Ok(TabPayload::GitHub(Box::new(item))),
+            Err(pr_err) if is_github_pr_not_found_error(&pr_err) => {
+                // GitHub Issues and PRs share one number space per repo, and `gh issue view`
+                // accepts `/pull/<N>` URLs directly and returns the canonical `/issues/<N>` URL.
+                fetch_github_issue_overview(&gh, &target.url)
+                    .map(|item| TabPayload::GitHub(Box::new(item)))
             }
-            let item =
-                parse_github_json(&String::from_utf8_lossy(&out.stdout), TargetKind::GitHubPr)?;
-            Ok(TabPayload::GitHub(Box::new(item)))
-        }
+            Err(pr_err) => Err(pr_err),
+        },
         Tab::Diff => {
             let out = Command::new(&gh)
                 .args(["pr", "diff", &target.url])
@@ -435,21 +463,13 @@ mutation SukimaReviewReply($threadId: ID!, $body: String!) {
 
 fn fetch_github_issue(target: &Target) -> Result<TabPayload, String> {
     let gh = find_bin("gh").ok_or_else(|| "Error: `gh` CLI not found in PATH.".to_owned())?;
-    let out = Command::new(&gh)
-        .args(["issue", "view", &target.url, "--json", GH_ISSUE_FIELDS])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("gh issue view failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "gh issue view failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    let item = fetch_github_issue_overview(&gh, &target.url)?;
+    // `gh issue view` succeeds on PR numbers too, returning a `/pull/<N>` URL.
+    // Upgrade to a full PR fetch so PR metadata, Diff, Checks, and Review tabs work.
+    if Target::parse(&item.url, "").kind == TargetKind::GitHubPr {
+        let pr_item = fetch_github_pr_overview(&gh, &item.url)?;
+        return Ok(TabPayload::GitHub(Box::new(pr_item)));
     }
-    let item = parse_github_json(
-        &String::from_utf8_lossy(&out.stdout),
-        TargetKind::GitHubIssue,
-    )?;
     Ok(TabPayload::GitHub(Box::new(item)))
 }
 

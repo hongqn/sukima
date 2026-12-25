@@ -603,6 +603,15 @@ pub fn strip_browser_marker(url: &str) -> &str {
         .unwrap_or(url)
 }
 
+/// Returns `true` when `gh pr view` stderr indicates the requested number is not a Pull Request
+/// (so callers can fall back to `gh issue view` in GitHub's shared numbering space).
+#[must_use]
+pub fn is_github_pr_not_found_error(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("could not resolve to a pullrequest")
+}
+
 /// Compute canonical key for browser tab deduplication; returns `None` for non-tracked URLs.
 #[must_use]
 pub fn canonical_browser_key(url: &str) -> Option<CanonicalKey> {
@@ -1764,5 +1773,16 @@ Updated docs/ARCHITECTURE.md cleanly.
                 "https://github.com/acme/api/blob/main/README.md",
             ]
         );
+    }
+
+    #[test]
+    fn detects_github_pr_not_found_error() {
+        assert!(is_github_pr_not_found_error(
+            "GraphQL: Could not resolve to a PullRequest with the number of 6. (repository.pullRequest)"
+        ));
+        assert!(is_github_pr_not_found_error(
+            "could not resolve to a pullrequest"
+        ));
+        assert!(!is_github_pr_not_found_error("authentication required"));
     }
 }
